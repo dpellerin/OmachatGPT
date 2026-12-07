@@ -1,6 +1,18 @@
 import {randomUUID} from "node:crypto";
 import {EventEmitter} from "node:events";
-import {loadState, saveState} from "./state.js";
+import {
+  conversationTitle,
+  DEFAULT_RETENTION,
+  deleteConversation as deleteStoredConversation,
+  derivedTitle,
+  historyEntryFromConversation,
+  loadConversation as loadStoredConversation,
+  loadConversations as loadStoredConversations,
+  loadState,
+  saveActiveConversation,
+  saveBlankActiveState,
+  setActiveConversation,
+} from "./state.js";
 import {
   DEFAULT_OPENROUTER_MODELS,
   loadOpenRouterConfig,
@@ -14,13 +26,15 @@ import {
   saveShortcutConfig,
   type ShortcutBinding,
 } from "./shortcut.js";
-import type {ChatMessage, ModelOption} from "./types.js";
+import type {ChatMessage, HistoryEntry, HistoryRetention, ModelOption, SavedConversation} from "./types.js";
 import {
   normalizeAssistantText,
   StreamingCitationResolver,
   StreamingLinkResolver,
   type CitationSource,
 } from "./render.js";
+
+export {conversationTitle};
 
 export const CHAT_INSTRUCTIONS = `You are a conversational assistant in a small personal chat popup.
 Talk like a warm, thoughtful, genuinely engaged conversation partner. Match the user's energy and register. Be curious, natural, and willing to have a point of view when it helps.
@@ -34,10 +48,11 @@ Use clear natural language and concise Markdown when it helps. Do not mention th
 export const REASONING_EFFORT = "low" as const;
 
 export interface ReadyState {
-  threadId: string;
+  conversationId: string | null;
   messages: ChatMessage[];
   resumed: boolean;
   model: string;
+  retention: HistoryRetention;
   reasoningEffort: typeof REASONING_EFFORT;
   models: ModelOption[];
   openRouterConfigured: boolean;
@@ -48,7 +63,15 @@ export interface ReadyState {
   shortcutLabel: string;
 }
 
+export interface DeleteConversationResult {
+  removed: boolean;
+  clearedActiveConversation: boolean;
+  history: HistoryEntry[];
+  readyState?: ReadyState;
+}
+
 export interface ChatClientOptions {
+  statePath?: string;
   openRouterFetch?: typeof fetch;
   openRouterConfigPath?: string;
   shortcutConfigPath?: string;
@@ -60,27 +83,13 @@ export function defaultModel(models: Array<{model: string}>): string {
   return models[0]?.model || "";
 }
 
-export function conversationTitle(text: string): string {
-  let title = text
-    .replace(/https?:\/\/\S+/g, "")
-    .replace(/[`#*_]/g, "")
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^(?:hey[,!]?\s+|please\s+)?(?:can|could|would) you (?:please )?(?:help me |tell me |explain to me )?/i, "")
-    .replace(/^(?:please |help me )/i, "")
-    .replace(/[.!?]+$/, "");
-  if (!title) return "New chat";
-  const words = title.split(" ");
-  title = words.slice(0, 10).join(" ");
-  if (title.length > 72) title = title.slice(0, 69).replace(/\s+\S*$/, "") + "…";
-  else if (words.length > 10) title += "…";
-  return title.charAt(0).toUpperCase() + title.slice(1);
-}
-
 export class ChatClient extends EventEmitter {
   private options: ChatClientOptions;
-  private threadId: string | null = null;
+  private conversationId: string | null = null;
+  private conversationTitleText: string | null = null;
+  private conversationCreatedAt: string | null = null;
+  private conversationUpdatedAt: string | null = null;
+  private retention: HistoryRetention = DEFAULT_RETENTION;
   private turnId: string | null = null;
   private turnStarting = false;
   private mutationPending = false;
@@ -108,12 +117,38 @@ export class ChatClient extends EventEmitter {
       : [];
   }
 
+  private currentSavedConversation(): SavedConversation | null {
+    if (!this.conversationId || this.messages.length === 0) return null;
+    const now = new Date().toISOString();
+    const updatedAt = this.conversationUpdatedAt || now;
+    const createdAt = this.conversationCreatedAt || updatedAt;
+    const title = this.conversationTitleText || derivedTitle(this.messages);
+    return {
+      id: this.conversationId,
+      title,
+      createdAt,
+      updatedAt,
+      model: this.model || DEFAULT_OPENROUTER_MODELS[0]?.model || "deepseek/deepseek-v4.1-flash",
+      messages: [...this.messages],
+    };
+  }
+
+  private resetActiveConversation(): void {
+    this.conversationId = null;
+    this.conversationTitleText = null;
+    this.conversationCreatedAt = null;
+    this.conversationUpdatedAt = null;
+    this.messages = [];
+  }
+
   async connect(): Promise<ReadyState> {
     this.openRouterConfig = await loadOpenRouterConfig(this.options.openRouterConfigPath);
     this.shortcutConfig = await loadShortcutConfig(this.options.shortcutConfigPath, this.options.hyprBindingsPath);
     this.rebuildModelCatalog();
 
-    const state = await loadState();
+    const fallbackModel = defaultModel(this.models) || DEFAULT_OPENROUTER_MODELS[0]?.model || "deepseek/deepseek-v4.1-flash";
+    const state = await loadState(this.options.statePath, fallbackModel);
+    this.retention = state?.retention ?? DEFAULT_RETENTION;
     this.model =
       this.models.length > 0
         ? state && this.models.some(({model}) => model === state.model)
@@ -121,19 +156,24 @@ export class ChatClient extends EventEmitter {
           : defaultModel(this.models)
         : "";
 
-    if (state && state.messages && state.messages.length > 0) {
-      this.threadId = state.threadId;
+    if (state && state.conversationId && state.messages.length > 0) {
+      this.conversationId = state.conversationId;
+      this.conversationTitleText = state.title || derivedTitle(state.messages);
+      this.conversationCreatedAt = state.createdAt || state.updatedAt;
+      this.conversationUpdatedAt = state.updatedAt;
       this.messages = state.messages;
       if (this.model && state.model !== this.model) {
-        await saveState(this.threadId, this.model, undefined, this.messages);
+        const saved = this.currentSavedConversation();
+        if (saved) {
+          await setActiveConversation(saved, this.model, this.options.statePath, this.retention);
+        }
       }
       return this.readyState(true);
     }
 
-    this.threadId = `openrouter-${randomUUID()}`;
-    this.messages = [];
+    this.resetActiveConversation();
     if (this.model) {
-      await saveState(this.threadId, this.model, undefined, this.messages);
+      await saveBlankActiveState(this.model, this.options.statePath, this.retention);
     }
     return this.readyState(false);
   }
@@ -146,16 +186,14 @@ export class ChatClient extends EventEmitter {
       this.model = "";
     } else if (!this.models.some((item) => item.model === this.model)) {
       this.model = defaultModel(this.models);
-      if (this.threadId) {
-        await saveState(this.threadId, this.model, undefined, this.messages);
-      }
-    }
-    if (!this.threadId) {
-      this.threadId = `openrouter-${randomUUID()}`;
-      this.messages = [];
     }
     if (this.model) {
-      await saveState(this.threadId, this.model, undefined, this.messages);
+      const saved = this.currentSavedConversation();
+      if (saved) {
+        await setActiveConversation(saved, this.model, this.options.statePath, this.retention);
+      } else {
+        await saveBlankActiveState(this.model, this.options.statePath, this.retention);
+      }
     }
     return this.readyState();
   }
@@ -202,11 +240,10 @@ export class ChatClient extends EventEmitter {
     if (this.busy) throw new Error("Wait for the current response or change to finish.");
     this.mutationPending = true;
     try {
-      this.threadId = `openrouter-${randomUUID()}`;
       this.turnId = null;
-      this.messages = [];
+      this.resetActiveConversation();
       if (this.model) {
-        await saveState(this.threadId, this.model, undefined, this.messages);
+        await saveBlankActiveState(this.model, this.options.statePath, this.retention);
       }
       return this.readyState(false);
     } finally {
@@ -217,12 +254,72 @@ export class ChatClient extends EventEmitter {
   async selectModel(model: string): Promise<ReadyState> {
     if (this.busy) throw new Error("Wait for the current response or change to finish.");
     if (!this.models.some((candidate) => candidate.model === model)) throw new Error("Selected model is unavailable.");
-    if (!this.threadId) throw new Error("Chat is not ready.");
     this.mutationPending = true;
     try {
       this.model = model;
-      await saveState(this.threadId, this.model, undefined, this.messages);
+      const saved = this.currentSavedConversation();
+      if (saved) {
+        await setActiveConversation(saved, this.model, this.options.statePath, this.retention);
+      } else {
+        await saveBlankActiveState(this.model, this.options.statePath, this.retention);
+      }
       return this.readyState();
+    } finally {
+      this.mutationPending = false;
+    }
+  }
+
+  async listHistory(): Promise<HistoryEntry[]> {
+    if (this.busy) throw new Error("Wait for the current response or change to finish.");
+    const conversations = await loadStoredConversations(this.options.statePath);
+    return conversations.map(historyEntryFromConversation);
+  }
+
+  async openConversation(id: string): Promise<ReadyState> {
+    if (this.busy) throw new Error("Wait for the current response or change to finish.");
+    this.mutationPending = true;
+    try {
+      const saved = await loadStoredConversation(id, this.options.statePath);
+      if (!saved) throw new Error("Conversation not found.");
+      this.conversationId = saved.id;
+      this.conversationTitleText = saved.title;
+      this.conversationCreatedAt = saved.createdAt;
+      this.conversationUpdatedAt = saved.updatedAt;
+      this.messages = [...saved.messages];
+      if (this.models.length > 0) {
+        if (this.models.some((m) => m.model === saved.model)) {
+          this.model = saved.model;
+        } else if (!this.model) {
+          this.model = defaultModel(this.models);
+        }
+      }
+      await setActiveConversation(saved, this.model || saved.model, this.options.statePath, this.retention);
+      return this.readyState(true);
+    } finally {
+      this.mutationPending = false;
+    }
+  }
+
+  async deleteConversation(id: string): Promise<DeleteConversationResult> {
+    if (this.busy) throw new Error("Wait for the current response or change to finish.");
+    this.mutationPending = true;
+    try {
+      const deleted = await deleteStoredConversation(id, this.options.statePath);
+      const clearedActiveConversation = deleted.removedActive || this.conversationId === id;
+      if (clearedActiveConversation) {
+        this.resetActiveConversation();
+        if (this.model) {
+          await saveBlankActiveState(this.model, this.options.statePath, this.retention);
+        }
+      }
+      const conversations = await loadStoredConversations(this.options.statePath);
+      const history = conversations.map(historyEntryFromConversation);
+      return {
+        removed: deleted.removed,
+        clearedActiveConversation,
+        history,
+        ...(clearedActiveConversation ? {readyState: this.readyState(false)} : {}),
+      };
     } finally {
       this.mutationPending = false;
     }
@@ -230,10 +327,11 @@ export class ChatClient extends EventEmitter {
 
   private readyState(resumed = true): ReadyState {
     return {
-      threadId: this.threadId || "",
+      conversationId: this.conversationId,
       messages: this.messages,
       resumed,
       model: this.model,
+      retention: this.retention,
       reasoningEffort: REASONING_EFFORT,
       models: this.models,
       openRouterConfigured: Boolean(this.openRouterConfig.key),
@@ -250,7 +348,7 @@ export class ChatClient extends EventEmitter {
     if (!this.openRouterConfig.key) {
       throw new Error("OpenRouter API key is required. Add your key in OmachatGPT Settings.");
     }
-    if (!this.threadId || !this.model) throw new Error("Chat is not ready.");
+    if (!this.model) throw new Error("Chat is not ready.");
 
     this.emit("model", this.model);
     this.turnStarting = true;
@@ -258,8 +356,25 @@ export class ChatClient extends EventEmitter {
     this.citationStream.reset();
     this.linkStream.reset();
 
+    const now = new Date().toISOString();
+    const isNewConversation = !this.conversationId;
+    if (isNewConversation) {
+      this.conversationId = randomUUID();
+      this.conversationTitleText = conversationTitle(text);
+      this.conversationCreatedAt = now;
+    }
+    this.conversationUpdatedAt = now;
+
     const userMessage: ChatMessage = {id: randomUUID(), role: "user", text};
     this.messages.push(userMessage);
+    const saved = this.currentSavedConversation();
+    if (saved) {
+      await saveActiveConversation(saved, this.options.statePath, this.retention);
+    }
+    if (isNewConversation && this.conversationId) {
+      this.emit("conversation", this.conversationId);
+    }
+
     const turnId = `or-turn-${randomUUID()}`;
     const itemId = `or-msg-${randomUUID()}`;
     const controller = new AbortController();
@@ -267,6 +382,14 @@ export class ChatClient extends EventEmitter {
     this.turnId = turnId;
     this.turnStarting = false;
     void this.runOpenRouterTurn(itemId, controller);
+  }
+
+  private async persistCurrentConversation(): Promise<void> {
+    this.conversationUpdatedAt = new Date().toISOString();
+    const saved = this.currentSavedConversation();
+    if (saved) {
+      await saveActiveConversation(saved, this.options.statePath, this.retention);
+    }
   }
 
   private async runOpenRouterTurn(itemId: string, controller: AbortController): Promise<void> {
@@ -299,9 +422,7 @@ export class ChatClient extends EventEmitter {
       const normalized = normalizeAssistantText(fullText || streamedText, this.citationSources.values());
       if (normalized) {
         this.messages.push({id: itemId, role: "assistant", text: normalized});
-        if (this.threadId) {
-          await saveState(this.threadId, this.model, undefined, this.messages);
-        }
+        await this.persistCurrentConversation();
         this.emit("message", itemId, normalized);
       }
       this.openRouterAbort = null;
@@ -313,9 +434,7 @@ export class ChatClient extends EventEmitter {
         if (streamedText.trim()) {
           const normalized = normalizeAssistantText(streamedText, this.citationSources.values());
           this.messages.push({id: itemId, role: "assistant", text: normalized});
-          if (this.threadId) {
-            await saveState(this.threadId, this.model, undefined, this.messages);
-          }
+          await this.persistCurrentConversation();
         }
         if (this.openRouterAbort === controller) {
           this.openRouterAbort = null;

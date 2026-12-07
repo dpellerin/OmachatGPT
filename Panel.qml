@@ -17,6 +17,13 @@ Item {
   property bool modelChangePending: false
   property bool expectedStop: false
   property bool settingsOpen: false
+  property bool historyOpen: false
+  property string activeConversationId: ""
+  property var historyEntries: []
+  property int selectedHistoryIndex: 0
+  property var pendingDeleteEntry: null
+  property var draftsByConversation: ({})
+  property string blankDraft: ""
   property string pendingOpenAction: ""
   property string notice: "Starting OmachatGPT…"
   property string modelIndicator: ""
@@ -108,11 +115,23 @@ Item {
     var action = String((payload && payload.action) || "")
     if (action === "settings") {
       root.openSettings()
+    } else if (action === "history") {
+      root.settingsOpen = false
+      modelPopup.close()
+      if (root.connected && !root.thinking && !root.modelChangePending) {
+        root.openHistory()
+      } else {
+        root.pendingOpenAction = "history"
+      }
     } else if (action === "chat") {
       root.settingsOpen = false
+      root.historyOpen = false
+      root.pendingDeleteEntry = null
       modelPopup.close()
     } else if (action === "newChat") {
       root.settingsOpen = false
+      root.historyOpen = false
+      root.pendingDeleteEntry = null
       modelPopup.close()
       if (root.connected && !root.thinking && !root.modelChangePending) {
         root.newChat()
@@ -124,8 +143,7 @@ Item {
     Qt.callLater(function() {
       if (!root.opened) return
       if (conversationView) conversationView.restoreScrollAfterOpen()
-      if (root.settingsOpen) keyField.forceActiveFocus()
-      else prompt.forceActiveFocus()
+      root.focusActiveView()
     })
   }
 
@@ -135,6 +153,8 @@ Item {
       root.savedNearBottom = root.nearBottom
     }
     root.opened = false
+    root.historyOpen = false
+    root.pendingDeleteEntry = null
     root.recordingShortcut = false
     modelPopup.close()
     if (root.thinking) root.interrupt()
@@ -151,13 +171,23 @@ Item {
     else root.open("{}")
   }
 
+  function focusActiveView() {
+    if (!root.opened) return
+    if (root.settingsOpen) keyField.forceActiveFocus()
+    else if (root.historyOpen) historyContainer.forceActiveFocus()
+    else if (prompt.enabled) prompt.forceActiveFocus()
+    else card.forceActiveFocus()
+  }
+
   function openSettings() {
     modelPopup.close()
+    root.historyOpen = false
+    root.pendingDeleteEntry = null
     root.settingsOpen = true
     root.settingsError = ""
     root.updateOpenRouterStatus(false)
     Qt.callLater(function() {
-      if (root.opened && root.settingsOpen) keyField.forceActiveFocus()
+      root.focusActiveView()
     })
   }
 
@@ -166,13 +196,148 @@ Item {
     root.recordingShortcut = false
     root.settingsError = ""
     Qt.callLater(function() {
-      if (root.opened && !root.settingsOpen) prompt.forceActiveFocus()
+      root.focusActiveView()
     })
   }
 
   function toggleSettings() {
     if (root.settingsOpen) root.closeSettings()
     else root.openSettings()
+  }
+
+  function relativeTimestamp(isoString) {
+    var ms = Date.parse(String(isoString || ""))
+    if (isNaN(ms)) return ""
+    var diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000))
+    if (diffSec < 60) return "now"
+    var diffMin = Math.floor(diffSec / 60)
+    if (diffMin < 60) return diffMin + "m"
+    var diffHour = Math.floor(diffMin / 60)
+    if (diffHour < 24) return diffHour + "h"
+    var diffDay = Math.floor(diffHour / 24)
+    if (diffDay < 7) return diffDay + "d"
+    var diffWeek = Math.floor(diffDay / 7)
+    if (diffDay < 30) return diffWeek + "w"
+    var diffMonth = Math.floor(diffDay / 30)
+    if (diffDay < 365) return diffMonth + "mo"
+    return Math.floor(diffDay / 365) + "y"
+  }
+
+  function saveDraftForCurrentConversation() {
+    var currentText = prompt ? String(prompt.text || "") : ""
+    if (root.activeConversationId !== "") {
+      var next = Object.assign({}, root.draftsByConversation)
+      if (currentText === "") delete next[root.activeConversationId]
+      else next[root.activeConversationId] = currentText
+      root.draftsByConversation = next
+    } else {
+      root.blankDraft = currentText
+    }
+  }
+
+  function restoreDraftForConversation(conversationId) {
+    if (!prompt) return
+    var id = String(conversationId || "")
+    if (id !== "") {
+      prompt.text = String(root.draftsByConversation[id] || "")
+    } else {
+      prompt.text = String(root.blankDraft || "")
+    }
+  }
+
+  function clearDraftForConversation(conversationId) {
+    var id = String(conversationId || "")
+    if (id !== "") {
+      var next = Object.assign({}, root.draftsByConversation)
+      delete next[id]
+      root.draftsByConversation = next
+    } else {
+      root.blankDraft = ""
+    }
+  }
+
+  function openHistory() {
+    if (!root.connected || root.thinking || root.modelChangePending) return
+    modelPopup.close()
+    root.settingsOpen = false
+    root.historyOpen = true
+    root.pendingDeleteEntry = null
+    root.selectedHistoryIndex = 0
+    root.sendCommand({ type: "listHistory" })
+    Qt.callLater(function() { root.focusActiveView() })
+  }
+
+  function closeHistory() {
+    if (!root.historyOpen) return
+    root.historyOpen = false
+    root.pendingDeleteEntry = null
+    Qt.callLater(function() { root.focusActiveView() })
+  }
+
+  function toggleHistory() {
+    if (root.historyOpen) root.closeHistory()
+    else root.openHistory()
+  }
+
+  function moveHistorySelection(delta) {
+    if (!root.historyOpen || !root.historyEntries || root.historyEntries.length === 0) return
+    var next = Math.max(0, Math.min(root.historyEntries.length - 1, root.selectedHistoryIndex + delta))
+    root.selectedHistoryIndex = next
+  }
+
+  function openSelectedHistoryConversation() {
+    if (!root.historyOpen || !root.historyEntries) return
+    if (root.selectedHistoryIndex < 0 || root.selectedHistoryIndex >= root.historyEntries.length) return
+    var entry = root.historyEntries[root.selectedHistoryIndex]
+    if (entry && entry.id) root.openHistoryConversation(String(entry.id))
+  }
+
+  function openHistoryConversation(conversationId) {
+    if (!root.connected || root.thinking || root.modelChangePending) return
+    var id = String(conversationId || "")
+    if (id === "") return
+    if (id !== root.activeConversationId) {
+      root.saveDraftForCurrentConversation()
+      root.restoreDraftForConversation(id)
+    }
+    root.historyOpen = false
+    root.pendingDeleteEntry = null
+    if (id === root.activeConversationId) {
+      Qt.callLater(function() { root.focusActiveView() })
+      return
+    }
+    root.sendCommand({ type: "openConversation", conversationId: id })
+  }
+
+  function requestDeleteSelectedHistoryConversation() {
+    if (!root.historyOpen || root.thinking || root.modelChangePending || root.pendingDeleteEntry !== null) return false
+    if (!root.historyEntries || root.selectedHistoryIndex < 0 || root.selectedHistoryIndex >= root.historyEntries.length) return false
+    root.pendingDeleteEntry = root.historyEntries[root.selectedHistoryIndex]
+    return true
+  }
+
+  function requestDeleteHistoryConversation(entry) {
+    if (!root.historyOpen || root.thinking || root.modelChangePending || !entry) return
+    root.pendingDeleteEntry = entry
+  }
+
+  function cancelDeleteHistoryConversation() {
+    root.pendingDeleteEntry = null
+    Qt.callLater(function() { root.focusActiveView() })
+  }
+
+  function confirmDeleteHistoryConversation() {
+    var entry = root.pendingDeleteEntry
+    root.pendingDeleteEntry = null
+    if (!entry || !entry.id || !root.connected || root.thinking || root.modelChangePending) return
+    var id = String(entry.id)
+    root.clearDraftForConversation(id)
+    if (id === root.activeConversationId) {
+      root.blankDraft = ""
+      if (prompt) prompt.text = ""
+    }
+    root.sendCommand({ type: "deleteConversation", conversationId: id })
+    Qt.callLater(function() { root.focusActiveView() })
   }
 
   function startBackend() {
@@ -501,6 +666,7 @@ Item {
   function sendMessage() {
     var text = prompt.text.trim()
     if (!text || !root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending) return
+    root.clearDraftForConversation(root.activeConversationId)
     prompt.text = ""
     root.lastRequest = text
     root.lastTurnFailed = false
@@ -522,7 +688,14 @@ Item {
 
   function newChat() {
     if (!root.connected || root.thinking || root.modelChangePending) return
+    if (root.activeConversationId !== "") {
+      root.saveDraftForCurrentConversation()
+    }
+    root.blankDraft = ""
+    if (prompt) prompt.text = ""
     root.settingsOpen = false
+    root.historyOpen = false
+    root.pendingDeleteEntry = null
     root.connected = false
     root.lastTurnFailed = false
     root.notice = "Starting a new chat…"
@@ -744,6 +917,11 @@ Item {
         ? Math.max(0, Math.round(Date.now() - root.backendStartedAt))
         : -1
       root.applyOpenRouterPayload(event, false)
+      root.activeConversationId = event.conversationId ? String(event.conversationId) : ""
+      if (event.clearedActiveConversation) {
+        root.blankDraft = ""
+        if (prompt) prompt.text = ""
+      }
       root.replaceMessages(event.messages || [])
       root.connected = true
       root.thinking = false
@@ -757,11 +935,24 @@ Item {
         root.newChat()
         return
       }
+      if (root.pendingOpenAction === "history") {
+        root.pendingOpenAction = ""
+        root.openHistory()
+        return
+      }
       Qt.callLater(function() {
-        if (!root.opened) return
-        if (root.settingsOpen) keyField.forceActiveFocus()
-        else prompt.forceActiveFocus()
+        root.focusActiveView()
       })
+    } else if (event.type === "conversation") {
+      root.activeConversationId = event.conversationId ? String(event.conversationId) : ""
+    } else if (event.type === "history") {
+      root.historyEntries = Array.isArray(event.history) ? event.history : []
+      root.selectedHistoryIndex = root.historyEntries.length === 0
+        ? 0
+        : Math.max(0, Math.min(root.selectedHistoryIndex, root.historyEntries.length - 1))
+      if (event.removedConversationId) {
+        root.clearDraftForConversation(String(event.removedConversationId))
+      }
     } else if (event.type === "modelsUpdated") {
       root.applyOpenRouterPayload(event, true)
       root.availableModels = event.models || []
@@ -876,6 +1067,7 @@ Item {
 
     BorderSurface {
       id: card
+      focus: true
       width: Math.min(Style.space(560), Math.max(Style.space(420), panel.width) - root.rightClearance - Style.gapsOut)
       height: Math.min(Style.space(820), Math.max(Style.space(560), panel.height) - root.topClearance - Style.gapsOut)
       anchors.top: parent.top
@@ -886,6 +1078,28 @@ Item {
       borderSpec: root.borderSpec
       radius: Style.cornerRadius
       padding: Style.spacing.panelPadding
+
+      Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_Escape) {
+          if (modelPopup.opened) modelPopup.close()
+          else if (root.settingsOpen) root.closeSettings()
+          else if (root.historyOpen) {
+            if (root.pendingDeleteEntry) root.cancelDeleteHistoryConversation()
+            else root.closeHistory()
+          } else if (root.thinking) root.interrupt()
+          else root.dismiss()
+          event.accepted = true
+        } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
+          root.toggleHistory()
+          event.accepted = true
+        } else if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_N) {
+          root.newChat()
+          event.accepted = true
+        } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Comma) {
+          root.toggleSettings()
+          event.accepted = true
+        }
+      }
 
       MouseArea {
         anchors.fill: parent
@@ -920,7 +1134,7 @@ Item {
 
             Text {
               anchors.verticalCenter: parent.verticalCenter
-              text: root.settingsOpen ? "OmachatGPT Settings" : "OmachatGPT"
+              text: root.settingsOpen ? "OmachatGPT Settings" : (root.historyOpen ? "History" : "OmachatGPT")
               color: root.accent
               font.family: Style.font.family
               font.pixelSize: Style.font.title
@@ -937,7 +1151,7 @@ Item {
             // OpenRouter Model Picker Trigger
             BorderSurface {
               id: modelPickerButton
-              visible: !root.settingsOpen
+              visible: !root.settingsOpen && !root.historyOpen
               width: Math.min(
                 Style.space(260),
                 Math.max(Style.space(140), modelPickerLabel.implicitWidth + Style.space(34))
@@ -1064,6 +1278,23 @@ Item {
                   }
                 }
               }
+            }
+
+            // History Toggle Button (visible outside Settings)
+            PanelActionButton {
+              id: historyHeaderButton
+              visible: !root.settingsOpen
+              size: Style.space(28)
+              iconText: root.historyOpen ? "󰅖" : "󰋚"
+              tooltipText: root.historyOpen ? "Back to chat (Esc)" : "History (Ctrl+K)"
+              enabled: root.connected && !root.thinking && !root.modelChangePending
+              opacity: enabled ? 1.0 : 0.45
+              foreground: root.historyOpen ? root.accent : root.foreground
+              hoverColor: root.accent
+              bordered: true
+              fontFamily: Style.font.family
+              fontSize: Style.font.body
+              onClicked: root.toggleHistory()
             }
 
             // Close Settings Button (only visible inside Settings view)
@@ -1530,7 +1761,7 @@ Item {
                 Text {
                   textFormat: Text.PlainText
                   width: parent.width
-                  text: "• Bar icon: Click to open the pull-down menu (Open Chat, New Chat, Settings…).\n• Summon from anywhere with " + root.shortcutLabel + " (or `omarchy-shell shell toggle dpellerin.omachatgpt '{}'`).\n• Models run over HTTPS through OpenRouter using your API key above."
+                  text: "• Bar icon: Click to open the pull-down menu (Open Chat, New Chat, History, Settings…).\n• Summon from anywhere with " + root.shortcutLabel + " (or `omarchy-shell shell toggle dpellerin.omachatgpt '{}'`).\n• Models run over HTTPS through OpenRouter using your API key above."
                   color: root.dim
                   wrapMode: Text.WordWrap
                   font.family: Style.font.family
@@ -1552,10 +1783,279 @@ Item {
           }
         }
 
+        // ---------- History View ----------
+        Item {
+          id: historyContainer
+          visible: !root.settingsOpen && root.historyOpen
+          focus: root.historyOpen
+          width: parent.width
+          height: parent.height - Style.space(76)
+
+          Keys.onPressed: function(event) {
+            if (event.key === Qt.Key_Escape) {
+              if (root.pendingDeleteEntry) root.cancelDeleteHistoryConversation()
+              else root.closeHistory()
+              event.accepted = true
+            } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
+              root.closeHistory()
+              event.accepted = true
+            } else if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_N) {
+              root.newChat()
+              event.accepted = true
+            } else if (event.key === Qt.Key_Up) {
+              root.moveHistorySelection(-1)
+              event.accepted = true
+            } else if (event.key === Qt.Key_Down) {
+              root.moveHistorySelection(1)
+              event.accepted = true
+            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+              if (root.pendingDeleteEntry) root.confirmDeleteHistoryConversation()
+              else root.openSelectedHistoryConversation()
+              event.accepted = true
+            } else if ((event.modifiers & Qt.ControlModifier)
+                       && (event.key === Qt.Key_Backspace || event.key === Qt.Key_Delete)) {
+              root.requestDeleteSelectedHistoryConversation()
+              event.accepted = true
+            }
+          }
+
+          Column {
+            anchors.fill: parent
+            spacing: Style.space(8)
+
+            // Delete confirmation banner
+            BorderSurface {
+              visible: root.pendingDeleteEntry !== null
+              width: parent.width
+              implicitHeight: deleteConfirmRow.implicitHeight + Style.space(18)
+              color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.14)
+              borderSpec: Border.controlSpec("focus", root.urgent, root.urgent)
+              radius: Style.cornerRadius
+
+              Item {
+                id: deleteConfirmRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(10)
+                anchors.rightMargin: Style.space(10)
+                implicitHeight: Math.max(deleteConfirmText.implicitHeight, deleteConfirmButtons.implicitHeight)
+
+                Text {
+                  id: deleteConfirmText
+                  textFormat: Text.PlainText
+                  anchors.left: parent.left
+                  anchors.right: deleteConfirmButtons.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.pendingDeleteEntry
+                    ? ("Delete \"" + String(root.pendingDeleteEntry.title || "conversation") + "\"?")
+                    : ""
+                  color: root.foreground
+                  wrapMode: Text.Wrap
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                }
+
+                Row {
+                  id: deleteConfirmButtons
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(6)
+
+                  Button {
+                    text: "Cancel"
+                    bordered: true
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: Style.font.family
+                    fontSize: Style.font.caption
+                    horizontalPadding: Style.space(8)
+                    verticalPadding: Style.space(3)
+                    onClicked: root.cancelDeleteHistoryConversation()
+                  }
+
+                  Button {
+                    text: "Delete"
+                    bordered: true
+                    selected: true
+                    foreground: root.foreground
+                    accent: root.urgent
+                    fontFamily: Style.font.family
+                    fontSize: Style.font.caption
+                    horizontalPadding: Style.space(8)
+                    verticalPadding: Style.space(3)
+                    onClicked: root.confirmDeleteHistoryConversation()
+                  }
+                }
+              }
+            }
+
+            Flickable {
+              id: historyScroll
+              width: parent.width
+              height: parent.height - (root.pendingDeleteEntry !== null ? (Style.space(52)) : 0)
+              contentWidth: width
+              contentHeight: historyColumn.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              interactive: contentHeight > height
+              ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+              Column {
+                id: historyColumn
+                width: historyScroll.width
+                spacing: Style.space(6)
+
+                Repeater {
+                  model: root.historyEntries
+                  delegate: BorderSurface {
+                    id: historyRow
+                    required property var modelData
+                    required property int index
+                    readonly property bool isSelected: root.selectedHistoryIndex === index
+                    readonly property bool isCurrent: String(modelData.id || "") !== "" && String(modelData.id) === root.activeConversationId
+                    readonly property bool isHovered: historyRowMouse.containsMouse
+
+                    width: historyColumn.width
+                    implicitHeight: historyRowContent.implicitHeight + Style.space(18)
+                    radius: Style.cornerRadius
+                    color: isSelected
+                      ? Style.selectedFillFor(root.foreground, root.accent)
+                      : (isHovered ? Style.hoverFillFor(root.foreground, root.accent) : Style.normalFillFor(root.foreground, root.accent))
+                    borderSpec: Border.controlSpec(isSelected ? "focus" : (isHovered ? "hover-cursor" : "normal"), root.foreground, root.accent)
+
+                    MouseArea {
+                      id: historyRowMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onEntered: root.selectedHistoryIndex = historyRow.index
+                      onClicked: root.openHistoryConversation(historyRow.modelData.id)
+                    }
+
+                    Column {
+                      id: historyRowContent
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.leftMargin: Style.space(12)
+                      anchors.rightMargin: Style.space(10)
+                      spacing: Style.space(4)
+
+                      Item {
+                        width: parent.width
+                        height: Style.space(20)
+
+                        Row {
+                          id: titleAndBadge
+                          anchors.left: parent.left
+                          anchors.right: rowRightControls.left
+                          anchors.rightMargin: Style.space(8)
+                          anchors.verticalCenter: parent.verticalCenter
+                          spacing: Style.space(6)
+
+                          Text {
+                            textFormat: Text.PlainText
+                            width: Math.min(implicitWidth, titleAndBadge.width - (currentBadge.visible ? currentBadge.width + Style.space(6) : 0))
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: String(historyRow.modelData.title || "New chat")
+                            color: root.foreground
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.bodySmall
+                            font.bold: true
+                            elide: Text.ElideRight
+                          }
+
+                          Rectangle {
+                            id: currentBadge
+                            visible: historyRow.isCurrent
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: currentBadgeLabel.implicitWidth + Style.space(10)
+                            height: Style.space(16)
+                            radius: Style.space(4)
+                            color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2)
+                            border.width: 1
+                            border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.5)
+
+                            Text {
+                              id: currentBadgeLabel
+                              textFormat: Text.PlainText
+                              anchors.centerIn: parent
+                              text: "Current"
+                              color: root.accent
+                              font.family: Style.font.family
+                              font.pixelSize: Math.max(10, Style.font.caption - 1)
+                              font.bold: true
+                            }
+                          }
+                        }
+
+                        Row {
+                          id: rowRightControls
+                          anchors.right: parent.right
+                          anchors.verticalCenter: parent.verticalCenter
+                          spacing: Style.space(6)
+
+                          Text {
+                            textFormat: Text.PlainText
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.relativeTimestamp(historyRow.modelData.updatedAt)
+                            color: root.dim
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                          }
+
+                          PanelActionButton {
+                            visible: historyRow.isHovered || historyRow.isSelected
+                            size: Style.space(20)
+                            iconText: "󰆴"
+                            tooltipText: "Delete conversation (Ctrl+Backspace)"
+                            foreground: root.dim
+                            hoverColor: root.urgent
+                            fontFamily: Style.font.family
+                            fontSize: Style.font.caption
+                            onClicked: root.requestDeleteHistoryConversation(historyRow.modelData)
+                          }
+                        }
+                      }
+
+                      Text {
+                        visible: String(historyRow.modelData.preview || "") !== ""
+                        textFormat: Text.PlainText
+                        width: parent.width
+                        text: String(historyRow.modelData.preview || "")
+                        color: root.dim
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
+                      }
+                    }
+                  }
+                }
+              }
+
+              Text {
+                anchors.centerIn: parent
+                width: parent.width - Style.space(36)
+                visible: root.historyEntries.length === 0
+                text: "No saved conversations yet.\n\nConversations with at least one message are saved automatically."
+                color: root.dim
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+              }
+            }
+          }
+        }
+
         // ---------- Chat Transcript View ----------
         Item {
           id: transcriptContainer
-          visible: !root.settingsOpen
+          visible: !root.settingsOpen && !root.historyOpen
           width: parent.width
           height: Math.max(
             Style.space(120),
@@ -1955,7 +2455,7 @@ Item {
         }
 
         Rectangle {
-          visible: !root.settingsOpen
+          visible: !root.settingsOpen && !root.historyOpen
           width: parent.width
           height: 1
           color: Color.popups.border
@@ -1963,7 +2463,7 @@ Item {
 
         // ---------- Status & Action Row ----------
         Item {
-          visible: !root.settingsOpen
+          visible: !root.settingsOpen && !root.historyOpen
           width: parent.width
           height: Style.space(22)
 
@@ -2047,7 +2547,7 @@ Item {
         // ---------- Composer ----------
         ScrollView {
           id: composer
-          visible: !root.settingsOpen
+          visible: !root.settingsOpen && !root.historyOpen
           width: parent.width
           height: Math.min(
             Style.space(120),
@@ -2099,8 +2599,12 @@ Item {
               if (event.key === Qt.Key_Escape) {
                 if (modelPopup.opened) modelPopup.close()
                 else if (root.settingsOpen) root.closeSettings()
+                else if (root.historyOpen) root.closeHistory()
                 else if (root.thinking) root.interrupt()
                 else root.dismiss()
+                event.accepted = true
+              } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
+                root.toggleHistory()
                 event.accepted = true
               } else if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_N) {
                 root.newChat()
@@ -2128,7 +2632,9 @@ Item {
           width: parent.width
           text: root.settingsOpen
             ? "Enter save/add  ·  Esc back to chat"
-            : "Enter send  ·  Shift+Enter newline  ·  Super+N new chat  ·  Ctrl+, settings  ·  Esc close"
+            : (root.historyOpen
+              ? "↑↓ select  ·  Enter open  ·  Ctrl+Bksp delete  ·  Super+N new chat  ·  Esc back"
+              : "Enter send  ·  Shift+Enter newline  ·  Ctrl+K history  ·  Super+N new chat  ·  Ctrl+, settings  ·  Esc close")
           color: root.dim
           horizontalAlignment: Text.AlignHCenter
           font.family: Style.font.family

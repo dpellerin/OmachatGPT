@@ -1,7 +1,13 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-export const STATE_VERSION = 3;
+import { DEFAULT_OPENROUTER_MODELS } from "./openrouter.js";
+export const STATE_VERSION = 4;
+const LEGACY_STATE_VERSION = 3;
+export const DEFAULT_RETENTION = "30d";
+const VALID_RETENTIONS = new Set(["7d", "30d", "90d", "1y", "forever"]);
+const MAX_PREVIEW_LENGTH = 160;
 export function stateDir(env = process.env) {
     if (env.OMACHATGPT_STATE_DIR)
         return env.OMACHATGPT_STATE_DIR;
@@ -13,48 +19,349 @@ export function stateDir(env = process.env) {
 export function statePath(env = process.env) {
     return join(stateDir(env), "state.json");
 }
-export async function loadState(path = statePath()) {
+export function conversationsDir(path = statePath()) {
+    return join(dirname(path), "conversations");
+}
+export function attachmentsDir(path = statePath()) {
+    return join(dirname(path), "attachments");
+}
+export function isValidConversationId(id) {
+    return Boolean(id &&
+        !id.includes("/") &&
+        !id.includes("\\") &&
+        !id.startsWith(".") &&
+        id !== "..");
+}
+function conversationFilePath(id, path = statePath()) {
+    if (!isValidConversationId(id))
+        return null;
+    return join(conversationsDir(path), `${id}.json`);
+}
+function isOpenRouterModel(model) {
+    return typeof model === "string" && model.includes("/");
+}
+function normalizeRetention(value) {
+    if (typeof value === "string" && VALID_RETENTIONS.has(value)) {
+        return value;
+    }
+    return DEFAULT_RETENTION;
+}
+function parseMessages(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    return raw
+        .filter((m) => Boolean(m &&
+        typeof m === "object" &&
+        typeof m.id === "string" &&
+        (m.role === "user" || m.role === "assistant") &&
+        typeof m.text === "string"))
+        .map((m) => ({
+        id: m.id,
+        role: m.role,
+        text: m.text,
+    }));
+}
+export function conversationTitle(text) {
+    let title = text
+        .replace(/https?:\/\/\S+/g, "")
+        .replace(/[`#*_]/g, "")
+        .replace(/[\u0000-\u001f\u007f]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .replace(/^(?:hey[,!]?\s+|please\s+)?(?:can|could|would) you (?:please )?(?:help me |tell me |explain to me )?/i, "")
+        .replace(/^(?:(?:please|help me)\s+)+/i, "")
+        .replace(/[.!?]+$/, "");
+    if (!title)
+        return "New chat";
+    const words = title.split(" ");
+    title = words.slice(0, 10).join(" ");
+    if (title.length > 72)
+        title = title.slice(0, 69).replace(/\s+\S*$/, "") + "…";
+    else if (words.length > 10)
+        title += "…";
+    return title.charAt(0).toUpperCase() + title.slice(1);
+}
+export function derivedTitle(messages) {
+    const firstUser = messages.find((m) => m.role === "user");
+    return firstUser ? conversationTitle(firstUser.text) : "New chat";
+}
+export function latestMessagePreview(messages) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i];
+        if (!message || (message.role !== "user" && message.role !== "assistant"))
+            continue;
+        const collapsed = message.text.replace(/\s+/g, " ").trim();
+        if (!collapsed)
+            continue;
+        if (collapsed.length <= MAX_PREVIEW_LENGTH)
+            return collapsed;
+        const sliced = collapsed.slice(0, MAX_PREVIEW_LENGTH - 1);
+        const trimmed = sliced.replace(/\s+\S*$/, "");
+        return `${trimmed || sliced}…`;
+    }
+    return "";
+}
+export function historyEntryFromConversation(conversation) {
+    return {
+        id: conversation.id,
+        title: conversation.title,
+        updatedAt: conversation.updatedAt,
+        preview: latestMessagePreview(conversation.messages),
+        model: conversation.model,
+        messageCount: conversation.messages.length,
+    };
+}
+async function ensurePrivateDir(dir) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700);
+}
+async function writePrivateJsonAtomic(filePath, data) {
+    const dir = dirname(filePath);
+    await ensurePrivateDir(dir);
+    const temporary = join(dir, `.tmp-${process.pid}-${randomUUID()}`);
     try {
-        const parsed = JSON.parse(await readFile(path, "utf8"));
-        if (parsed.version !== STATE_VERSION || typeof parsed.threadId !== "string" || !parsed.threadId)
+        await writeFile(temporary, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+        await chmod(temporary, 0o600);
+        await rename(temporary, filePath);
+        await chmod(filePath, 0o600);
+    }
+    catch (error) {
+        await unlink(temporary).catch(() => undefined);
+        throw error;
+    }
+}
+async function readConversationFile(filePath) {
+    try {
+        const raw = JSON.parse(await readFile(filePath, "utf8"));
+        if (typeof raw.id !== "string" ||
+            !isValidConversationId(raw.id) ||
+            typeof raw.model !== "string" ||
+            !raw.model ||
+            typeof raw.updatedAt !== "string" ||
+            !raw.updatedAt) {
             return null;
-        if (typeof parsed.model !== "string" || !parsed.model || typeof parsed.updatedAt !== "string")
+        }
+        const messages = parseMessages(raw.messages);
+        if (messages.length === 0)
             return null;
-        const messages = Array.isArray(parsed.messages)
-            ? parsed.messages.filter((m) => Boolean(m &&
-                typeof m === "object" &&
-                typeof m.id === "string" &&
-                (m.role === "user" || m.role === "assistant") &&
-                typeof m.text === "string"))
-            : undefined;
+        const rawTitle = typeof raw.title === "string" ? raw.title.trim() : "";
+        const title = rawTitle || derivedTitle(messages);
+        const createdAt = typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : raw.updatedAt;
+        return {
+            id: raw.id,
+            title,
+            createdAt,
+            updatedAt: raw.updatedAt,
+            model: raw.model,
+            messages,
+        };
+    }
+    catch {
+        return null;
+    }
+}
+async function readActiveStateRecord(path = statePath()) {
+    try {
+        const raw = JSON.parse(await readFile(path, "utf8"));
+        if (raw.version !== STATE_VERSION || typeof raw.updatedAt !== "string" || !raw.updatedAt) {
+            return null;
+        }
+        const activeConversationId = typeof raw.activeConversationId === "string" && isValidConversationId(raw.activeConversationId)
+            ? raw.activeConversationId
+            : null;
         return {
             version: STATE_VERSION,
-            threadId: parsed.threadId,
-            model: parsed.model,
-            updatedAt: parsed.updatedAt,
-            ...(messages ? { messages } : {}),
+            activeConversationId,
+            model: typeof raw.model === "string" ? raw.model : "",
+            retention: normalizeRetention(raw.retention),
+            updatedAt: raw.updatedAt,
         };
+    }
+    catch {
+        return null;
+    }
+}
+async function migrateLegacyV3(raw, path, defaultModelSlug) {
+    const rawModel = typeof raw.model === "string" ? raw.model.trim() : "";
+    const model = isOpenRouterModel(rawModel) ? rawModel : defaultModelSlug;
+    const updatedAt = typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : new Date().toISOString();
+    const messages = parseMessages(raw.messages);
+    if (messages.length === 0) {
+        await saveBlankActiveState(model, path, DEFAULT_RETENTION, updatedAt);
+        return {
+            version: STATE_VERSION,
+            conversationId: null,
+            model,
+            retention: DEFAULT_RETENTION,
+            updatedAt,
+            messages: [],
+        };
+    }
+    const record = {
+        id: randomUUID(),
+        title: derivedTitle(messages),
+        createdAt: updatedAt,
+        updatedAt,
+        model,
+        messages,
+    };
+    await saveActiveConversation(record, path, DEFAULT_RETENTION);
+    return {
+        version: STATE_VERSION,
+        conversationId: record.id,
+        title: record.title,
+        createdAt: record.createdAt,
+        model: record.model,
+        retention: DEFAULT_RETENTION,
+        updatedAt: record.updatedAt,
+        messages: record.messages,
+    };
+}
+export async function loadState(path = statePath(), defaultModelSlug = DEFAULT_OPENROUTER_MODELS[0]?.model || "deepseek/deepseek-v4.1-flash") {
+    let raw;
+    try {
+        raw = JSON.parse(await readFile(path, "utf8"));
     }
     catch (error) {
         if (error.code === "ENOENT")
             return null;
         return null;
     }
-}
-export async function saveState(threadId, model, path = statePath(), messages) {
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    const temporary = `${path}.${process.pid}.tmp`;
-    const data = {
+    if (raw.version === LEGACY_STATE_VERSION) {
+        return migrateLegacyV3(raw, path, defaultModelSlug);
+    }
+    if (raw.version !== STATE_VERSION || typeof raw.updatedAt !== "string" || !raw.updatedAt) {
+        return null;
+    }
+    const retention = normalizeRetention(raw.retention);
+    const rawModel = typeof raw.model === "string" ? raw.model : "";
+    const activeId = typeof raw.activeConversationId === "string" && isValidConversationId(raw.activeConversationId)
+        ? raw.activeConversationId
+        : null;
+    if (activeId) {
+        const saved = await loadConversation(activeId, path);
+        if (saved) {
+            return {
+                version: STATE_VERSION,
+                conversationId: saved.id,
+                title: saved.title,
+                createdAt: saved.createdAt,
+                model: isOpenRouterModel(rawModel) ? rawModel : saved.model,
+                retention,
+                updatedAt: saved.updatedAt,
+                messages: saved.messages,
+            };
+        }
+    }
+    return {
         version: STATE_VERSION,
-        threadId,
-        model,
-        updatedAt: new Date().toISOString(),
-        ...(messages ? { messages } : {}),
+        conversationId: null,
+        model: rawModel,
+        retention,
+        updatedAt: raw.updatedAt,
+        messages: [],
     };
-    await writeFile(temporary, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-    await chmod(temporary, 0o600);
-    await rename(temporary, path);
-    await chmod(path, 0o600);
+}
+export async function saveActiveConversation(record, path = statePath(), retention = DEFAULT_RETENTION) {
+    const destPath = conversationFilePath(record.id, path);
+    if (!destPath) {
+        throw new Error("Invalid conversation identifier.");
+    }
+    if (record.messages.length === 0) {
+        throw new Error("Cannot persist an empty conversation.");
+    }
+    const activeRecord = {
+        version: STATE_VERSION,
+        activeConversationId: record.id,
+        model: record.model,
+        retention,
+        updatedAt: record.updatedAt,
+    };
+    await writePrivateJsonAtomic(destPath, record);
+    await writePrivateJsonAtomic(path, activeRecord);
+}
+export async function setActiveConversation(record, model, path = statePath(), retention = DEFAULT_RETENTION) {
+    if (!isValidConversationId(record.id)) {
+        throw new Error("Invalid conversation identifier.");
+    }
+    const activeRecord = {
+        version: STATE_VERSION,
+        activeConversationId: record.id,
+        model,
+        retention,
+        updatedAt: record.updatedAt,
+    };
+    await writePrivateJsonAtomic(path, activeRecord);
+}
+export async function saveBlankActiveState(model, path = statePath(), retention = DEFAULT_RETENTION, updatedAt = new Date().toISOString()) {
+    const activeRecord = {
+        version: STATE_VERSION,
+        activeConversationId: null,
+        model,
+        retention,
+        updatedAt,
+    };
+    await writePrivateJsonAtomic(path, activeRecord);
+}
+export async function loadConversation(id, path = statePath()) {
+    const filePath = conversationFilePath(id, path);
+    if (!filePath)
+        return null;
+    return readConversationFile(filePath);
+}
+export async function loadConversations(path = statePath()) {
+    const dir = conversationsDir(path);
+    let entries;
+    try {
+        entries = await readdir(dir);
+    }
+    catch (error) {
+        if (error.code === "ENOENT")
+            return [];
+        return [];
+    }
+    const conversations = [];
+    for (const name of entries) {
+        if (!name.endsWith(".json") || name.startsWith("."))
+            continue;
+        const record = await readConversationFile(join(dir, name));
+        if (record)
+            conversations.push(record);
+    }
+    conversations.sort((lhs, rhs) => {
+        const lTime = Date.parse(lhs.updatedAt);
+        const rTime = Date.parse(rhs.updatedAt);
+        if (!Number.isNaN(lTime) && !Number.isNaN(rTime) && lTime !== rTime) {
+            return rTime - lTime;
+        }
+        if (lhs.updatedAt !== rhs.updatedAt) {
+            return lhs.updatedAt < rhs.updatedAt ? 1 : -1;
+        }
+        return lhs.id.localeCompare(rhs.id);
+    });
+    return conversations;
+}
+export async function deleteConversation(id, path = statePath()) {
+    const filePath = conversationFilePath(id, path);
+    if (!filePath) {
+        return { removed: false, removedActive: false };
+    }
+    const active = await readActiveStateRecord(path);
+    let removed = false;
+    try {
+        await unlink(filePath);
+        removed = true;
+    }
+    catch (error) {
+        if (error.code !== "ENOENT")
+            throw error;
+    }
+    await rm(join(attachmentsDir(path), id), { recursive: true, force: true }).catch(() => undefined);
+    const removedActive = active?.activeConversationId === id;
+    if (removedActive && active) {
+        await saveBlankActiveState(active.model, path, active.retention);
+    }
+    return { removed, removedActive };
 }
 export function friendlyError(error) {
     const message = error instanceof Error ? error.message : String(error);

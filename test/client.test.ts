@@ -216,8 +216,11 @@ test("resuming legacy v3 state falls back from Codex slug to default OpenRouter 
     assert.equal(ready.messages.length, 2);
 
     const persisted = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8")) as Record<string, unknown>;
+    assert.equal(persisted.version, 4);
     assert.equal(persisted.model, "deepseek/deepseek-v4.1-flash");
+    assert.equal(typeof persisted.activeConversationId, "string");
     assert.equal("codexSyncedCount" in persisted, false);
+    assert.equal("threadId" in persisted, false);
   } finally {
     await client.close();
     delete process.env.OMACHATGPT_STATE_DIR;
@@ -298,6 +301,171 @@ test("OpenRouter streaming supports two-pass web search, citations, and Unicode 
     assert.match(messages.at(-1) || "", /x² \+ α/);
     assert.match(messages.at(-1) || "", /\[Fresno Forecast\]\(https:\/\/weather\.example\.com\/fresno\)/);
   } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("empty conversations are not saved; first message auto-titles and History CRUD works", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-history-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  let turnCount = 0;
+  const fakeFetch: typeof fetch = async () => {
+    turnCount++;
+    return sseResponse([{choices: [{delta: {content: `Reply #${turnCount}`}}]}]);
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+  });
+
+  try {
+    const initial = await client.connect();
+    assert.equal(initial.conversationId, null);
+    assert.deepEqual(await client.listHistory(), []);
+
+    await client.newChat();
+    await client.newChat();
+    assert.deepEqual(await client.listHistory(), []);
+
+    const assignedIds: string[] = [];
+    client.on("conversation", (id: string) => assignedIds.push(id));
+
+    let done = new Promise<void>((resolve) => client.once("done", resolve));
+    await client.send("Please help me plan a trip to Kyoto!");
+    await done;
+
+    assert.equal(assignedIds.length, 1);
+    const firstId = assignedIds[0]!;
+    let history = await client.listHistory();
+    assert.equal(history.length, 1);
+    assert.equal(history[0]?.id, firstId);
+    assert.equal(history[0]?.title, "Plan a trip to Kyoto");
+    assert.equal(history[0]?.preview, "Reply #1");
+
+    const blank = await client.newChat();
+    assert.equal(blank.conversationId, null);
+    assert.deepEqual(blank.messages, []);
+
+    // Wait a tick so updatedAt is strictly newer for Conv B.
+    await new Promise((r) => setTimeout(r, 15));
+
+    done = new Promise<void>((resolve) => client.once("done", resolve));
+    await client.send("Best espresso beans for pour-over");
+    await done;
+
+    const secondId = assignedIds[1]!;
+    assert.notEqual(secondId, firstId);
+
+    history = await client.listHistory();
+    assert.deepEqual(history.map((h) => h.id), [secondId, firstId]);
+
+    const reopened = await client.openConversation(firstId);
+    assert.equal(reopened.conversationId, firstId);
+    assert.equal(reopened.messages.length, 2);
+    assert.equal(reopened.messages[0]?.text, "Please help me plan a trip to Kyoto!");
+
+    const deleted = await client.deleteConversation(firstId);
+    assert.equal(deleted.removed, true);
+    assert.equal(deleted.clearedActiveConversation, true);
+    assert.equal(deleted.readyState?.conversationId, null);
+    assert.deepEqual(deleted.readyState?.messages, []);
+    assert.deepEqual(deleted.history.map((h) => h.id), [secondId]);
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("History remains accessible when no OpenRouter API key is configured", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-unconfigured-history-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+
+  await writeFile(
+    join(stateDir, "state.json"),
+    JSON.stringify({
+      version: 3,
+      threadId: "legacy-thread",
+      model: "deepseek/deepseek-v4.1-flash",
+      updatedAt: "2026-12-06T12:00:00.000Z",
+      messages: [
+        {id: "u1", role: "user", text: "Saved before key removal"},
+        {id: "a1", role: "assistant", text: "Still readable!"},
+      ],
+    }),
+  );
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+  });
+
+  try {
+    const ready = await client.connect();
+    assert.equal(ready.openRouterConfigured, false);
+    assert.ok(ready.conversationId);
+    assert.equal(ready.messages.length, 2);
+
+    const history = await client.listHistory();
+    assert.equal(history.length, 1);
+    assert.equal(history[0]?.title, "Saved before key removal");
+
+    await client.newChat();
+    const reopened = await client.openConversation(history[0]!.id);
+    assert.equal(reopened.messages.length, 2);
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("History operations are blocked while a turn is active", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-turn-gate-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  let releaseTurn!: () => void;
+  const turnGate = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
+  });
+
+  const fakeFetch: typeof fetch = async () => {
+    await turnGate;
+    return sseResponse([{choices: [{delta: {content: "Done"}}]}]);
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+  });
+
+  try {
+    await client.connect();
+    const done = new Promise<void>((resolve) => client.once("done", resolve));
+    await client.send("Hold on");
+
+    await assert.rejects(client.listHistory(), /wait for the current response/i);
+    await assert.rejects(client.openConversation("any"), /wait for the current response/i);
+    await assert.rejects(client.deleteConversation("any"), /wait for the current response/i);
+
+    releaseTurn();
+    await done;
+
+    const history = await client.listHistory();
+    assert.equal(history.length, 1);
+  } finally {
+    releaseTurn();
     await client.close();
     delete process.env.OMACHATGPT_STATE_DIR;
   }
