@@ -30,6 +30,7 @@ export interface ChatMessage {
   role: Role;
   text: string;
   attachments?: ImageAttachment[];
+  reasoning?: string;
 }
 
 export interface ErrorDetails {

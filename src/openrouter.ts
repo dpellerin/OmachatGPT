@@ -172,6 +172,7 @@ export interface OpenRouterStreamOptions {
   onDelta: (delta: string) => void;
   onSearching: () => void;
   onCitation?: (source: CitationSource) => void;
+  onReasoning?: (reasoning: string) => void;
   fetchImpl?: typeof fetch;
   attachmentDataLoader?: (attachment: ImageAttachment) => Promise<Buffer | null> | Buffer | null;
 }
@@ -183,6 +184,7 @@ interface ToolCallAccumulator {
 }
 
 interface SingleStreamResult {
+  reasoning: string;
   content: string;
   toolCalls: ToolCallAccumulator[];
   citations: Array<{url: string; title: string}>;
@@ -439,31 +441,107 @@ function serializeMessageContent(
   return parts.length > 0 ? parts : message.text;
 }
 
+function isBeamModel(model: string): boolean {
+  return model.startsWith("reflection/beam-");
+}
+
+function beamQuotedHistoryEntry(message: ChatMessage): string {
+  const speaker = message.role === "user" ? "User" : "Assistant";
+  return `${speaker}: ${message.text}`;
+}
+
+function isCacheControlRejection(error: unknown): error is OpenRouterError {
+  return (
+    error instanceof OpenRouterError &&
+    (error.status === 400 || error.status === 422) &&
+    /cache.?control/i.test(error.rawBody)
+  );
+}
+
+function appendSearchGuidance(guidance: string, apiMessages: Array<Record<string, unknown>>): void {
+  for (let i = apiMessages.length - 1; i >= 0; i--) {
+    const msg = apiMessages[i];
+    if (msg?.role === "user") {
+      if (typeof msg.content === "string") {
+        msg.content = msg.content ? `${msg.content}\n\n${guidance}` : guidance;
+      } else if (Array.isArray(msg.content)) {
+        msg.content = [...msg.content, {type: "text", text: guidance}];
+      } else {
+        msg.content = guidance;
+      }
+      return;
+    }
+  }
+  apiMessages.push({role: "user", content: guidance});
+}
+
 async function runSingleStream(
   options: OpenRouterStreamOptions,
   extraBody: Record<string, unknown>,
   emitContentDeltas: boolean,
+  includeCacheControl = true,
+  searchFocusGuidance?: string,
 ): Promise<SingleStreamResult> {
   const fetchFn = options.fetchImpl || globalThis.fetch;
+  const replayReasoning = isBeamModel(options.model);
+  let messages: ChatMessage[] = options.messages.map((message) => ({...message}));
+  if (replayReasoning) {
+    let lastMissing = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (msg && msg.role === "assistant" && !msg.reasoning) {
+        lastMissing = i;
+        break;
+      }
+    }
+    if (lastMissing >= 0) {
+      const history = messages
+        .slice(0, lastMissing + 1)
+        .map(beamQuotedHistoryEntry)
+        .join("\n\n");
+      const context = `[Earlier conversation, supplied as context only:\n${history}\nEnd of earlier conversation.]\n\n`;
+      messages = messages.slice(lastMissing + 1);
+      if (messages[0]?.role === "user") {
+        messages[0] = {...messages[0], text: context + messages[0].text};
+      } else {
+        messages.unshift({id: "beam-history", role: "user", text: context});
+      }
+    }
+  }
+
   let currentTurnUserIndex = -1;
-  for (let i = options.messages.length - 1; i >= 0; i--) {
-    if (options.messages[i]?.role === "user") {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user") {
       currentTurnUserIndex = i;
       break;
     }
   }
   const resolvedAttachments = await resolveAttachments(
-    options.messages,
+    messages,
     currentTurnUserIndex,
     options.attachmentDataLoader,
   );
-  const apiMessages = [
+
+  const apiMessages: Array<Record<string, unknown>> = [
     {role: "system", content: options.instructions},
-    ...options.messages.map((message, idx) => ({
+    ...messages.map((message, idx) => ({
       role: message.role,
       content: serializeMessageContent(message, resolvedAttachments[idx] ?? []),
+      ...(replayReasoning && message.role === "assistant" && message.reasoning ? {reasoning: message.reasoning} : {}),
     })),
   ];
+  if (searchFocusGuidance) {
+    appendSearchGuidance(searchFocusGuidance, apiMessages);
+  }
+
+  const requestBody: Record<string, unknown> = {
+    model: options.model,
+    messages: apiMessages,
+    stream: true,
+    reasoning: {effort: "low", exclude: !replayReasoning},
+    ...(includeCacheControl && messages.length > 0 ? {cache_control: {type: "ephemeral"}} : {}),
+    ...extraBody,
+  };
 
   const authScheme = ["Bear", "er"].join("");
   const response = await fetchFn(OPENROUTER_API_URL, {
@@ -474,13 +552,7 @@ async function runSingleStream(
       "HTTP-Referer": "https://github.com/dpellerin/OmachatGPT",
       "X-Title": "OmachatGPT",
     },
-    body: JSON.stringify({
-      model: options.model,
-      messages: apiMessages,
-      stream: true,
-      reasoning: {effort: "low", exclude: true},
-      ...extraBody,
-    }),
+    body: JSON.stringify(requestBody),
     signal: options.signal,
   });
 
@@ -497,6 +569,7 @@ async function runSingleStream(
   const decoder = new TextDecoder();
   let buffer = "";
   let content = "";
+  let reasoning = "";
   const toolCalls = new Map<number, ToolCallAccumulator>();
   const citations: Array<{url: string; title: string}> = [];
   const seenUrls = new Set<string>();
@@ -534,6 +607,8 @@ async function runSingleStream(
       choices?: Array<{
         delta?: {
           content?: string | null;
+          reasoning?: string | null;
+          reasoning_content?: string | null;
           annotations?: unknown;
           tool_calls?: Array<{
             index?: number;
@@ -556,6 +631,17 @@ async function runSingleStream(
     }
     const choice = parsed.choices?.[0];
     if (!choice) return;
+    if (replayReasoning) {
+      const reasoningText =
+        typeof choice.delta?.reasoning === "string"
+          ? choice.delta.reasoning
+          : typeof choice.delta?.reasoning_content === "string"
+            ? choice.delta.reasoning_content
+            : "";
+      if (reasoningText) {
+        reasoning += reasoningText;
+      }
+    }
     recordAnnotations(choice.delta?.annotations);
     recordAnnotations(choice.message?.annotations);
 
@@ -597,16 +683,47 @@ async function runSingleStream(
   }
 
   return {
+    reasoning,
     content,
     toolCalls: Array.from(toolCalls.values()),
     citations,
   };
 }
 
+async function runWithCacheControlFallback(
+  options: OpenRouterStreamOptions,
+  extraBody: Record<string, unknown>,
+  emitContentDeltas: boolean,
+  cacheState: {includeCacheControl: boolean},
+  searchFocusGuidance?: string,
+): Promise<SingleStreamResult> {
+  try {
+    return await runSingleStream(
+      options,
+      extraBody,
+      emitContentDeltas,
+      cacheState.includeCacheControl,
+      searchFocusGuidance,
+    );
+  } catch (error) {
+    if (cacheState.includeCacheControl && isCacheControlRejection(error)) {
+      cacheState.includeCacheControl = false;
+      return runSingleStream(options, extraBody, emitContentDeltas, false, searchFocusGuidance);
+    }
+    throw error;
+  }
+}
+
 export async function streamOpenRouterTurn(options: OpenRouterStreamOptions): Promise<string> {
+  const cacheState = {includeCacheControl: true};
   let firstPass: SingleStreamResult;
   try {
-    firstPass = await runSingleStream(options, {tools: [WEB_SEARCH_TOOL], tool_choice: "auto"}, true);
+    firstPass = await runWithCacheControlFallback(
+      options,
+      {tools: [WEB_SEARCH_TOOL], tool_choice: "auto"},
+      true,
+      cacheState,
+    );
   } catch (error) {
     const status = (error as {status?: number}).status;
     const rawBody = String((error as {rawBody?: string}).rawBody || error);
@@ -618,7 +735,7 @@ export async function streamOpenRouterTurn(options: OpenRouterStreamOptions): Pr
       !isVisionUnsupported &&
       (status === 400 || (/tool|function/i.test(rawBody) && status !== 401 && status !== 402 && status !== 429))
     ) {
-      firstPass = await runSingleStream(options, {}, true);
+      firstPass = await runWithCacheControlFallback(options, {}, true, cacheState);
     } else {
       throw error;
     }
@@ -626,6 +743,7 @@ export async function streamOpenRouterTurn(options: OpenRouterStreamOptions): Pr
 
   const searchCall = firstPass.toolCalls.find((call) => call.name === "web_search");
   if (!searchCall) {
+    options.onReasoning?.(firstPass.reasoning);
     return appendMissingCitations(firstPass.content, firstPass.citations);
   }
 
@@ -639,16 +757,19 @@ export async function streamOpenRouterTurn(options: OpenRouterStreamOptions): Pr
 
   options.onSearching();
 
-  const searchInstructions = query
-    ? `${options.instructions}\n\nThe user's question requires current web information (search focus: "${query}"). Use the provided web search results and cite sources with Markdown links.`
-    : options.instructions;
+  const searchFocusGuidance = query
+    ? `The user's question requires current web information (search focus: "${query}"). Use the provided web search results and cite sources with Markdown links.`
+    : undefined;
 
-  const secondPass = await runSingleStream(
-    {...options, instructions: searchInstructions},
+  const secondPass = await runWithCacheControlFallback(
+    options,
     {plugins: [{id: "web", max_results: 5}]},
     true,
+    cacheState,
+    searchFocusGuidance,
   );
 
+  options.onReasoning?.(secondPass.reasoning);
   return appendMissingCitations(secondPass.content, secondPass.citations);
 }
 

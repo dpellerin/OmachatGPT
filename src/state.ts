@@ -178,6 +178,9 @@ function parseMessages(raw: unknown): ChatMessage[] {
         role: m.role,
         text: m.text,
         ...(attachments.length > 0 ? {attachments} : {}),
+        ...(m.role === "assistant" && typeof m.reasoning === "string" && m.reasoning.length > 0
+          ? {reasoning: m.reasoning}
+          : {}),
       };
     });
 }

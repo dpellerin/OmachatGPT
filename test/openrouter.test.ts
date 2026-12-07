@@ -198,6 +198,192 @@ test("streamOpenRouterTurn throws OpenRouterError with structured details on HTT
   );
 });
 
+test("streamOpenRouterTurn sends ephemeral cache_control on non-empty message lists and omits it when empty", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+    return sseResponse([{choices: [{delta: {content: "Cached reply"}}]}]);
+  };
+
+  await streamOpenRouterTurn({
+    key: "test-key",
+    model: "deepseek/deepseek-v4.1-flash",
+    instructions: "Be helpful.",
+    messages: [{id: "u1", role: "user", text: "Hello"}],
+    signal: new AbortController().signal,
+    onDelta: () => {},
+    onSearching: () => {},
+    fetchImpl: fakeFetch,
+  });
+
+  await streamOpenRouterTurn({
+    key: "test-key",
+    model: "deepseek/deepseek-v4.1-flash",
+    instructions: "Be helpful.",
+    messages: [],
+    signal: new AbortController().signal,
+    onDelta: () => {},
+    onSearching: () => {},
+    fetchImpl: fakeFetch,
+  });
+
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[0]?.cache_control, {type: "ephemeral"});
+  assert.equal("cache_control" in (bodies[1] || {}), false);
+});
+
+test("streamOpenRouterTurn retries once without cache_control on 400/422 errors mentioning cache_control", async () => {
+  for (const status of [400, 422] as const) {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+      if (bodies.length === 1) {
+        return new Response(
+          JSON.stringify({error: {message: "Unknown field: cache_control is not supported"}}),
+          {status, headers: {"Content-Type": "application/json"}},
+        );
+      }
+      return sseResponse([{choices: [{delta: {content: `Recovered ${status}`}}]}]);
+    };
+
+    const deltas: string[] = [];
+    const result = await streamOpenRouterTurn({
+      key: "test-key",
+      model: "deepseek/deepseek-v4.1-flash",
+      instructions: "Be helpful.",
+      messages: [{id: "u1", role: "user", text: "Hi"}],
+      signal: new AbortController().signal,
+      onDelta: (d) => deltas.push(d),
+      onSearching: () => {},
+      fetchImpl: fakeFetch,
+    });
+
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies[0]?.cache_control, {type: "ephemeral"});
+    assert.equal("cache_control" in (bodies[1] || {}), false);
+    assert.ok(Array.isArray(bodies[1]?.tools));
+    assert.equal(deltas.join(""), `Recovered ${status}`);
+    assert.equal(result, `Recovered ${status}`);
+  }
+});
+
+test("streamOpenRouterTurn captures delta.reasoning and delta.reasoning_content only for reflection/beam-* models", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+    return sseResponse([
+      {choices: [{delta: {reasoning: "Private thought 1. "}}]},
+      {choices: [{delta: {reasoning_content: "Private thought 2."}}]},
+      {choices: [{delta: {content: "Visible answer"}}]},
+    ]);
+  };
+
+  const beamDeltas: string[] = [];
+  let beamReasoning = "";
+  const beamResult = await streamOpenRouterTurn({
+    key: "test-key",
+    model: "reflection/beam-1",
+    instructions: "Be helpful.",
+    messages: [{id: "u1", role: "user", text: "Think quietly"}],
+    signal: new AbortController().signal,
+    onDelta: (d) => beamDeltas.push(d),
+    onSearching: () => {},
+    onReasoning: (r) => {
+      beamReasoning = r;
+    },
+    fetchImpl: fakeFetch,
+  });
+
+  const nonBeamDeltas: string[] = [];
+  let nonBeamReasoning = "unchanged";
+  const nonBeamResult = await streamOpenRouterTurn({
+    key: "test-key",
+    model: "deepseek/deepseek-v4.1-flash",
+    instructions: "Be helpful.",
+    messages: [{id: "u1", role: "user", text: "Think quietly"}],
+    signal: new AbortController().signal,
+    onDelta: (d) => nonBeamDeltas.push(d),
+    onSearching: () => {},
+    onReasoning: (r) => {
+      nonBeamReasoning = r;
+    },
+    fetchImpl: fakeFetch,
+  });
+
+  assert.deepEqual(bodies[0]?.reasoning, {effort: "low", exclude: false});
+  assert.equal(beamReasoning, "Private thought 1. Private thought 2.");
+  assert.equal(beamDeltas.join(""), "Visible answer");
+  assert.equal(beamResult, "Visible answer");
+
+  assert.deepEqual(bodies[1]?.reasoning, {effort: "low", exclude: true});
+  assert.equal(nonBeamReasoning, "");
+  assert.equal(nonBeamDeltas.join(""), "Visible answer");
+  assert.equal(nonBeamResult, "Visible answer");
+});
+
+test("streamOpenRouterTurn replays Beam reasoning only to reflection/beam-* models and quotes earlier non-Beam turns", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+    return sseResponse([{choices: [{delta: {content: "Follow-up"}}]}]);
+  };
+
+  const conversation = [
+    {id: "u1", role: "user" as const, text: "First question"},
+    {id: "a1", role: "assistant" as const, text: "Non-beam answer"},
+    {id: "u2", role: "user" as const, text: "Second question"},
+    {id: "a2", role: "assistant" as const, text: "Beam answer", reasoning: "secret beam chain"},
+    {id: "u3", role: "user" as const, text: "Third question"},
+  ];
+
+  await streamOpenRouterTurn({
+    key: "test-key",
+    model: "reflection/beam-1",
+    instructions: "Be helpful.",
+    messages: conversation,
+    signal: new AbortController().signal,
+    onDelta: () => {},
+    onSearching: () => {},
+    fetchImpl: fakeFetch,
+  });
+
+  await streamOpenRouterTurn({
+    key: "test-key",
+    model: "deepseek/deepseek-v4.1-flash",
+    instructions: "Be helpful.",
+    messages: conversation,
+    signal: new AbortController().signal,
+    onDelta: () => {},
+    onSearching: () => {},
+    fetchImpl: fakeFetch,
+  });
+
+  const beamMessages = bodies[0]?.messages as Array<Record<string, unknown>>;
+  assert.equal(beamMessages.length, 4);
+  assert.equal(beamMessages[0]?.role, "system");
+  assert.equal(beamMessages[1]?.role, "user");
+  assert.equal(
+    beamMessages[1]?.content,
+    "[Earlier conversation, supplied as context only:\nUser: First question\n\nAssistant: Non-beam answer\nEnd of earlier conversation.]\n\nSecond question",
+  );
+  assert.deepEqual(beamMessages[2], {
+    role: "assistant",
+    content: "Beam answer",
+    reasoning: "secret beam chain",
+  });
+  assert.deepEqual(beamMessages[3], {
+    role: "user",
+    content: "Third question",
+  });
+
+  const nonBeamMessages = bodies[1]?.messages as Array<Record<string, unknown>>;
+  assert.equal(nonBeamMessages.length, 6);
+  for (const msg of nonBeamMessages) {
+    assert.equal("reasoning" in msg, false);
+  }
+  assert.equal(nonBeamMessages[4]?.content, "Beam answer");
+});
+
 test("streamOpenRouterTurn enforces multi-turn replay budget (all current + up to 3 earlier within 10 MB) and missing-file placeholders", async () => {
   const mkAtt = (id: string, byteSize = 100, mediaType = "image/jpeg") => ({
     id,
