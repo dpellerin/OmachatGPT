@@ -12,6 +12,15 @@ export interface ChatMessage {
   text: string;
 }
 
+export interface ErrorDetails {
+  status?: number;
+  provider?: string;
+  errorType?: string;
+  providerCode?: string;
+  upstreamMessage?: string;
+  summary: string;
+}
+
 export interface PersistedState {
   version: 3;
   threadId: string;

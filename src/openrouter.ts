@@ -1,6 +1,6 @@
 import {chmod, mkdir, readFile, rename, writeFile} from "node:fs/promises";
 import {dirname, join} from "node:path";
-import type {ChatMessage, ModelOption} from "./types.js";
+import type {ChatMessage, ErrorDetails, ModelOption} from "./types.js";
 import type {CitationSource} from "./render.js";
 import {stateDir} from "./state.js";
 
@@ -186,24 +186,129 @@ interface SingleStreamResult {
   citations: Array<{url: string; title: string}>;
 }
 
-function extractErrorMessage(status: number, bodyText: string): Error {
+export class OpenRouterError extends Error {
+  readonly status: number;
+  readonly rawBody: string;
+  readonly details: ErrorDetails;
+
+  constructor(message: string, status: number, rawBody: string, details: ErrorDetails) {
+    super(message);
+    this.name = "OpenRouterError";
+    this.status = status;
+    this.rawBody = rawBody;
+    this.details = details;
+  }
+}
+
+export function extractOpenRouterError(status: number, bodyText: string): OpenRouterError {
   let detail = "";
+  let provider: string | undefined;
+  let errorType: string | undefined;
+  let providerCode: string | undefined;
+  let upstreamMessage: string | undefined;
+
   try {
-    const parsed = JSON.parse(bodyText) as {error?: {message?: string; metadata?: {raw?: string}}};
-    detail = parsed.error?.message || "";
+    const parsed = JSON.parse(bodyText) as {
+      error?: {
+        message?: unknown;
+        type?: unknown;
+        code?: unknown;
+        metadata?: {
+          provider_name?: unknown;
+          error_type?: unknown;
+          provider_code?: unknown;
+          raw?: unknown;
+        };
+      };
+    };
+    const err = parsed.error;
+    if (err && typeof err === "object") {
+      if (typeof err.message === "string") detail = err.message.trim();
+      const metadata = err.metadata;
+      if (metadata && typeof metadata === "object") {
+        if (typeof metadata.provider_name === "string" && metadata.provider_name.trim()) {
+          provider = metadata.provider_name.trim();
+        }
+        if (typeof metadata.error_type === "string" && metadata.error_type.trim()) {
+          errorType = metadata.error_type.trim();
+        }
+        if (typeof metadata.provider_code === "string" && metadata.provider_code.trim()) {
+          providerCode = metadata.provider_code.trim();
+        } else if (typeof metadata.provider_code === "number") {
+          providerCode = String(metadata.provider_code);
+        }
+        if (typeof metadata.raw === "string" && metadata.raw.trim()) {
+          const trimmedRaw = metadata.raw.trim();
+          let upstream: Record<string, unknown> | null = null;
+          try {
+            const candidate = JSON.parse(trimmedRaw) as unknown;
+            if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+              upstream = candidate as Record<string, unknown>;
+            }
+          } catch {
+            upstream = null;
+          }
+          if (upstream) {
+            const nestedError = upstream.error;
+            const reason =
+              (nestedError && typeof nestedError === "object" && typeof (nestedError as {message?: unknown}).message === "string"
+                ? (nestedError as {message: string}).message
+                : undefined) ||
+              (typeof upstream.message === "string" ? upstream.message : undefined) ||
+              (typeof upstream.detail === "string" ? upstream.detail : undefined) ||
+              (typeof upstream.error === "string" ? upstream.error : undefined);
+            if (reason && reason.trim()) {
+              upstreamMessage = reason.trim();
+            }
+          } else if (!trimmedRaw.startsWith("{")) {
+            upstreamMessage = trimmedRaw;
+          }
+        }
+      }
+      if (!errorType && typeof err.type === "string" && err.type.trim()) {
+        errorType = err.type.trim();
+      }
+      if (!providerCode && (typeof err.code === "string" || typeof err.code === "number")) {
+        const codeStr = String(err.code).trim();
+        if (codeStr) providerCode = codeStr;
+      }
+    }
   } catch {
     detail = bodyText.trim();
   }
+
+  let message: string;
   if (status === 401 || status === 403 || /invalid.*key|unauthorized|auth/i.test(detail)) {
-    return new Error("OpenRouter API key is missing or invalid. Check your key in OmachatGPT Settings.");
+    message = "OpenRouter API key is missing or invalid. Check your key in OmachatGPT Settings.";
+  } else if (status === 402 || /insufficient.*credit|balance/i.test(detail)) {
+    message = "Your OpenRouter account is out of credits. Top up at openrouter.ai and try again.";
+  } else if (status === 429 || /rate.?limit/i.test(detail)) {
+    message = "OpenRouter rate limit reached. Wait a moment or try another model.";
+  } else {
+    message = detail || `OpenRouter request failed (HTTP ${status}).`;
   }
-  if (status === 402 || /insufficient.*credit|balance/i.test(detail)) {
-    return new Error("Your OpenRouter account is out of credits. Top up at openrouter.ai and try again.");
+
+  if (!upstreamMessage && detail && detail !== message) {
+    upstreamMessage = detail;
   }
-  if (status === 429 || /rate.?limit/i.test(detail)) {
-    return new Error("OpenRouter rate limit reached. Wait a moment or try another model.");
-  }
-  return new Error(detail || `OpenRouter request failed (HTTP ${status}).`);
+
+  const lines: string[] = [message];
+  if (status > 0) lines.push(`HTTP status: ${status}`);
+  if (provider) lines.push(`Provider: ${provider}`);
+  if (errorType) lines.push(`Error type: ${errorType}`);
+  if (providerCode) lines.push(`Provider code: ${providerCode}`);
+  if (upstreamMessage && upstreamMessage !== message) lines.push(`Upstream message: ${upstreamMessage}`);
+
+  const details: ErrorDetails = {
+    ...(status > 0 ? {status} : {}),
+    ...(provider ? {provider} : {}),
+    ...(errorType ? {errorType} : {}),
+    ...(providerCode ? {providerCode} : {}),
+    ...(upstreamMessage ? {upstreamMessage} : {}),
+    summary: lines.join("\n"),
+  };
+
+  return new OpenRouterError(message, status, bodyText, details);
 }
 
 async function runSingleStream(
@@ -238,10 +343,7 @@ async function runSingleStream(
 
   if (!response.ok) {
     const errorBody = await response.text().catch(() => "");
-    const err = extractErrorMessage(response.status, errorBody);
-    (err as Error & {status?: number; rawBody?: string}).status = response.status;
-    (err as Error & {status?: number; rawBody?: string}).rawBody = errorBody;
-    throw err;
+    throw extractOpenRouterError(response.status, errorBody);
   }
 
   if (!response.body) {
@@ -305,7 +407,9 @@ async function runSingleStream(
       return;
     }
     if (parsed.error?.message) {
-      throw new Error(parsed.error.message);
+      const code = (parsed.error as {code?: unknown}).code;
+      const status = typeof code === "number" && code >= 400 && code < 600 ? code : 0;
+      throw extractOpenRouterError(status, payload);
     }
     const choice = parsed.choices?.[0];
     if (!choice) return;

@@ -4,7 +4,7 @@ import {mkdtemp, readFile, writeFile} from "node:fs/promises";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {ChatClient} from "../src/client.js";
-import {saveOpenRouterConfig} from "../src/openrouter.js";
+import {OpenRouterError, saveOpenRouterConfig} from "../src/openrouter.js";
 
 function sseResponse(events: Array<Record<string, unknown>>): Response {
   const encoder = new TextEncoder();
@@ -297,6 +297,281 @@ test("OpenRouter streaming supports two-pass web search, citations, and Unicode 
     assert.deepEqual(fetchCalls[1]?.plugins, [{id: "web", max_results: 5}]);
     assert.match(messages.at(-1) || "", /x² \+ α/);
     assert.match(messages.at(-1) || "", /\[Fresno Forecast\]\(https:\/\/weather\.example\.com\/fresno\)/);
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("stopping before the first token keeps only the submitted user message in transcript and saved state", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-stop-pretoken-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  let requestAborted = false;
+  let fetchStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    fetchStarted = resolve;
+  });
+
+  const fakeFetch: typeof fetch = (_input, init) => {
+    fetchStarted();
+    return new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        requestAborted = true;
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    });
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+  });
+
+  try {
+    await client.connect();
+    let doneCount = 0;
+    const messagesEmitted: string[] = [];
+    const done = new Promise<void>((resolve) => {
+      client.on("done", () => {
+        doneCount += 1;
+        resolve();
+      });
+    });
+    client.on("message", (_id: string, text: string) => messagesEmitted.push(text));
+
+    await client.send("Cancel me before any token arrives", "user-msg-1");
+    assert.equal(client.busy, true);
+    await started;
+
+    await client.interrupt();
+    await done;
+
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(requestAborted, true);
+    assert.equal(client.busy, false);
+    assert.equal(doneCount, 1);
+    assert.deepEqual(messagesEmitted, []);
+
+    const persisted = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8")) as {
+      messages: Array<{id: string; role: string; text: string}>;
+    };
+    assert.deepEqual(persisted.messages, [
+      {id: "user-msg-1", role: "user", text: "Cancel me before any token arrives"},
+    ]);
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("stopping mid-stream keeps submitted message and partial reply in transcript and saved state", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-stop-midstream-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  const encoder = new TextEncoder();
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({choices: [{delta: {content: "Partial answer so far"}}]})}\n\n`),
+        );
+      },
+    });
+    init?.signal?.addEventListener("abort", () => {
+      try {
+        streamController.error(Object.assign(new Error("Aborted"), {name: "AbortError"}));
+      } catch {
+        // Already closed.
+      }
+    });
+    return new Response(stream, {status: 200, headers: {"Content-Type": "text/event-stream"}});
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+  });
+
+  try {
+    await client.connect();
+    let doneCount = 0;
+    const messagesEmitted: string[] = [];
+    const firstDelta = new Promise<void>((resolve) => client.once("delta", () => resolve()));
+    const done = new Promise<void>((resolve) => {
+      client.on("done", () => {
+        doneCount += 1;
+        resolve();
+      });
+    });
+    client.on("message", (_id: string, text: string) => messagesEmitted.push(text));
+
+    await client.send("Tell me a story", "user-msg-2");
+    await firstDelta;
+
+    await client.interrupt();
+    await done;
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(doneCount, 1);
+    assert.equal(client.busy, false);
+    assert.deepEqual(messagesEmitted, ["Partial answer so far"]);
+
+    const persisted = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8")) as {
+      messages: Array<{id: string; role: string; text: string}>;
+    };
+    assert.equal(persisted.messages.length, 2);
+    assert.deepEqual(persisted.messages[0], {id: "user-msg-2", role: "user", text: "Tell me a story"});
+    assert.equal(persisted.messages[1]?.role, "assistant");
+    assert.equal(persisted.messages[1]?.text, "Partial answer so far");
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("retired execution late callbacks cannot mutate transcript or saved state", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-retired-exec-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  let resolveFirstFetch!: (res: Response) => void;
+  let fetchCount = 0;
+  const fakeFetch: typeof fetch = (_input, _init) => {
+    fetchCount += 1;
+    if (fetchCount === 1) {
+      // Ignores abort signal and resolves late with stale text!
+      return new Promise<Response>((resolve) => {
+        resolveFirstFetch = resolve;
+      });
+    }
+    return Promise.resolve(sseResponse([{choices: [{delta: {content: "Fresh reply"}}]}]));
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+  });
+
+  try {
+    await client.connect();
+    const firstDone = new Promise<void>((resolve) => client.once("done", resolve));
+    await client.send("First prompt", "u1");
+    await client.interrupt();
+    await firstDone;
+
+    // Now start a second turn while the first fetch resolves late with stale data.
+    const emittedDeltas: string[] = [];
+    const emittedMessages: string[] = [];
+    client.on("delta", (d: string) => emittedDeltas.push(d));
+    client.on("message", (_id: string, text: string) => emittedMessages.push(text));
+
+    resolveFirstFetch(sseResponse([{choices: [{delta: {content: "STALE LEAK"}}]}]));
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(emittedDeltas, []);
+    assert.deepEqual(emittedMessages, []);
+
+    const secondDone = new Promise<void>((resolve) => client.once("done", resolve));
+    await client.send("Second prompt", "u2");
+    await secondDone;
+
+    assert.equal(emittedDeltas.join(""), "Fresh reply");
+    assert.deepEqual(emittedMessages, ["Fresh reply"]);
+
+    const persisted = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8")) as {
+      messages: Array<{id: string; role: string; text: string}>;
+    };
+    assert.deepEqual(
+      persisted.messages.map((m) => ({role: m.role, text: m.text})),
+      [
+        {role: "user", text: "First prompt"},
+        {role: "user", text: "Second prompt"},
+        {role: "assistant", text: "Fresh reply"},
+      ],
+    );
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("retry retries a failed turn in place without duplicating the user message", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-retry-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  const bodies: Array<Record<string, unknown>> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+    if (bodies.length === 1) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "Upstream error",
+            metadata: {provider_name: "Together", error_type: "server_error", provider_code: "503"},
+          },
+        }),
+        {status: 503, headers: {"Content-Type": "application/json"}},
+      );
+    }
+    return sseResponse([{choices: [{delta: {content: "Recovered reply"}}]}]);
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+  });
+
+  try {
+    await client.connect();
+    const errorReceived = new Promise<Error>((resolve) => client.once("error", resolve));
+    await client.send("Retry me", "user-retry-1");
+    const err = await errorReceived;
+    assert.ok(err instanceof OpenRouterError);
+    assert.equal(err.details.status, 503);
+    assert.equal(err.details.provider, "Together");
+    assert.equal(client.busy, false);
+
+    // Retrying with wrong ID rejects.
+    await assert.rejects(client.retry("wrong-id"), /no failed message to retry/i);
+
+    const done = new Promise<void>((resolve) => client.once("done", resolve));
+    await client.retry("user-retry-1");
+    await done;
+
+    assert.equal(bodies.length, 2);
+    const secondMessages = bodies[1]?.messages as Array<{role: string; content: string}>;
+    assert.deepEqual(secondMessages.slice(1), [{role: "user", content: "Retry me"}]);
+
+    const persisted = JSON.parse(await readFile(join(stateDir, "state.json"), "utf8")) as {
+      messages: Array<{id: string; role: string; text: string}>;
+    };
+    assert.equal(persisted.messages.length, 2);
+    assert.deepEqual(persisted.messages[0], {id: "user-retry-1", role: "user", text: "Retry me"});
+    assert.equal(persisted.messages[1]?.text, "Recovered reply");
+
+    // Once completed, retrying again rejects because the last message is an assistant reply.
+    await assert.rejects(client.retry("user-retry-1"), /no failed message to retry/i);
   } finally {
     await client.close();
     delete process.env.OMACHATGPT_STATE_DIR;
