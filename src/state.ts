@@ -1,10 +1,8 @@
 import {chmod, mkdir, readFile, rename, writeFile} from "node:fs/promises";
 import {dirname, join} from "node:path";
 import {homedir} from "node:os";
-import type {ChatMessage, PersistedState, ThreadItem, ThreadTurn} from "./types.js";
-import {citationSourcesFromResults, normalizeAssistantText, type CitationSource} from "./render.js";
+import type {ChatMessage, PersistedState} from "./types.js";
 
-export const DEFAULT_MODEL = "gpt-6-luna";
 export const STATE_VERSION = 3;
 
 export function stateDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -33,14 +31,12 @@ export async function loadState(path = statePath()): Promise<PersistedState | nu
               typeof m.text === "string",
           ))
       : undefined;
-    const codexSyncedCount = typeof parsed.codexSyncedCount === "number" ? parsed.codexSyncedCount : undefined;
     return {
       version: STATE_VERSION,
       threadId: parsed.threadId,
       model: parsed.model,
       updatedAt: parsed.updatedAt,
       ...(messages ? {messages} : {}),
-      ...(codexSyncedCount !== undefined ? {codexSyncedCount} : {}),
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -53,7 +49,6 @@ export async function saveState(
   model: string,
   path = statePath(),
   messages?: ChatMessage[],
-  codexSyncedCount?: number,
 ): Promise<void> {
   await mkdir(dirname(path), {recursive: true, mode: 0o700});
   const temporary = `${path}.${process.pid}.tmp`;
@@ -63,7 +58,6 @@ export async function saveState(
     model,
     updatedAt: new Date().toISOString(),
     ...(messages ? {messages} : {}),
-    ...(codexSyncedCount !== undefined ? {codexSyncedCount} : {}),
   };
   await writeFile(temporary, `${JSON.stringify(data, null, 2)}\n`, {mode: 0o600});
   await chmod(temporary, 0o600);
@@ -71,40 +65,19 @@ export async function saveState(
   await chmod(path, 0o600);
 }
 
-function itemToMessage(item: ThreadItem, sources: Iterable<CitationSource> = []): ChatMessage | null {
-  if (item.type === "userMessage") {
-    const text = (item.content || [])
-      .filter((part) => part.type === "text" && typeof part.text === "string")
-      .map((part) => part.text)
-      .join("\n");
-    return text ? {id: item.id, role: "user", text} : null;
-  }
-  if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) {
-    return {id: item.id, role: "assistant", text: normalizeAssistantText(item.text, sources)};
-  }
-  return null;
-}
-
-export function messagesFromTurns(turns: ThreadTurn[]): ChatMessage[] {
-  return turns.flatMap((turn) => {
-    const sources = turn.items.flatMap((item) => (item.type === "webSearch" ? citationSourcesFromResults(item.results) : []));
-    return turn.items.map((item) => itemToMessage(item, sources)).filter((item): item is ChatMessage => item !== null);
-  });
-}
-
 export function friendlyError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (/unauthorized|not logged in|authentication/i.test(message)) {
-    return "ChatGPT sign-in is required. Run `codex login` in a regular terminal, or configure OpenRouter in Settings.";
+  if (/openrouter api key/i.test(message)) {
+    return message.replace(/\s+/g, " ").trim();
   }
-  if (/usageLimitExceeded|rate.?limit|quota|usage limit/i.test(message)) {
-    return "Your Codex usage limit has been reached. Try again after the allowance resets.";
+  if (/unauthorized|invalid.*key|authentication/i.test(message)) {
+    return "OpenRouter API key is missing or invalid. Check your key in OmachatGPT Settings.";
   }
-  if (/ENOENT.*codex|spawn codex ENOENT|codex executable was not found/i.test(message)) {
-    return "Codex is not installed or is not on PATH. Update Omarchy or configure OpenRouter in Settings.";
+  if (/insufficient.*credit|balance|out of credits/i.test(message)) {
+    return "Your OpenRouter account is out of credits. Top up at openrouter.ai and try again.";
   }
-  if (/model.*unavailable/i.test(message)) {
-    return "That model is not available to this account. Choose another model or update Codex.";
+  if (/rate.?limit|quota/i.test(message)) {
+    return "OpenRouter rate limit reached. Wait a moment or try another model.";
   }
   return message.replace(/\s+/g, " ").trim() || "Something went wrong.";
 }
