@@ -30,7 +30,11 @@ Item {
   property bool savedNearBottom: true
   property string noticeBeforeCopy: ""
   property string lastRequest: ""
+  property string lastUserMessageId: ""
+  property string activeExecutionId: ""
   property bool lastTurnFailed: false
+  property var errorDetails: null
+  property string errorDetailsText: ""
   property double backendStartedAt: 0
   property int coldStarts: 0
   property int warmReopens: 0
@@ -111,9 +115,11 @@ Item {
     } else if (action === "chat") {
       root.settingsOpen = false
       modelPopup.close()
+      errorDetailsPopup.close()
     } else if (action === "newChat") {
       root.settingsOpen = false
       modelPopup.close()
+      errorDetailsPopup.close()
       if (root.connected && !root.thinking && !root.modelChangePending) {
         root.newChat()
       } else {
@@ -125,6 +131,7 @@ Item {
       if (!root.opened) return
       if (conversationView) conversationView.restoreScrollAfterOpen()
       if (root.settingsOpen) keyField.forceActiveFocus()
+      else if (root.thinking) card.forceActiveFocus()
       else prompt.forceActiveFocus()
     })
   }
@@ -137,8 +144,11 @@ Item {
     root.opened = false
     root.recordingShortcut = false
     modelPopup.close()
-    if (root.thinking) root.interrupt()
-    if (backend.running) warmShutdownTimer.restart()
+    errorDetailsPopup.close()
+    if (backend.running) {
+      if (root.thinking) warmShutdownTimer.stop()
+      else warmShutdownTimer.restart()
+    }
   }
 
   function dismiss() {
@@ -153,6 +163,7 @@ Item {
 
   function openSettings() {
     modelPopup.close()
+    errorDetailsPopup.close()
     root.settingsOpen = true
     root.settingsError = ""
     root.updateOpenRouterStatus(false)
@@ -181,8 +192,11 @@ Item {
     root.expectedStop = false
     root.connected = false
     root.thinking = false
+    root.activeExecutionId = ""
     root.modelChangePending = false
     root.lastTurnFailed = false
+    root.errorDetails = null
+    root.errorDetailsText = ""
     root.notice = "Starting OmachatGPT…"
     root.modelIndicator = ""
     root.selectedModel = ""
@@ -199,6 +213,7 @@ Item {
     root.expectedStop = true
     root.connected = false
     root.thinking = false
+    root.activeExecutionId = ""
     backend.running = false
   }
 
@@ -501,23 +516,40 @@ Item {
   function sendMessage() {
     var text = prompt.text.trim()
     if (!text || !root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending) return
+    var userMessageId = "user-" + Date.now() + "-" + Math.floor(Math.random() * 100000)
+    var executionId = "exec-" + Date.now() + "-" + Math.floor(Math.random() * 100000)
     prompt.text = ""
     root.lastRequest = text
+    root.lastUserMessageId = userMessageId
+    root.activeExecutionId = executionId
     root.lastTurnFailed = false
+    root.errorDetails = null
+    root.errorDetailsText = ""
+    errorDetailsPopup.close()
     root.userScrolled = false
     root.nearBottom = true
-    conversation.append({ messageId: "user-" + Date.now(), messageRole: "user", body: text, messageFinal: true })
+    conversation.append({ messageId: userMessageId, messageRole: "user", body: text, messageFinal: true })
     root.streamingId = ""
     root.thinking = true
     root.notice = "Thinking…"
-    root.sendCommand({ type: "send", text: text })
+    root.sendCommand({ type: "send", text: text, itemId: userMessageId, executionId: executionId })
     root.scrollToEnd()
+    Qt.callLater(function() { if (root.opened && root.thinking) card.forceActiveFocus() })
   }
 
   function retryLastMessage() {
-    if (!root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending || root.lastRequest === "") return
-    prompt.text = root.lastRequest
-    root.sendMessage()
+    if (!root.lastTurnFailed || !root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending || root.lastUserMessageId === "") return
+    var executionId = "exec-" + Date.now() + "-" + Math.floor(Math.random() * 100000)
+    root.lastTurnFailed = false
+    root.errorDetails = null
+    root.errorDetailsText = ""
+    errorDetailsPopup.close()
+    root.activeExecutionId = executionId
+    root.streamingId = ""
+    root.thinking = true
+    root.notice = "Thinking…"
+    root.sendCommand({ type: "retry", itemId: root.lastUserMessageId, executionId: executionId })
+    Qt.callLater(function() { if (root.opened && root.thinking) card.forceActiveFocus() })
   }
 
   function newChat() {
@@ -525,6 +557,11 @@ Item {
     root.settingsOpen = false
     root.connected = false
     root.lastTurnFailed = false
+    root.lastUserMessageId = ""
+    root.activeExecutionId = ""
+    root.errorDetails = null
+    root.errorDetailsText = ""
+    errorDetailsPopup.close()
     root.notice = "Starting a new chat…"
     root.sendCommand({ type: "newChat" })
   }
@@ -532,7 +569,18 @@ Item {
   function interrupt() {
     if (!root.thinking) return
     root.notice = "Stopping…"
-    root.sendCommand({ type: "interrupt" })
+    root.sendCommand({ type: "interrupt", executionId: root.activeExecutionId })
+  }
+
+  function removeMessageById(itemId) {
+    var id = String(itemId || "")
+    if (id === "") return
+    for (var i = conversation.count - 1; i >= 0; i--) {
+      if (conversation.get(i).messageId === id) {
+        conversation.remove(i)
+        return
+      }
+    }
   }
 
   function scrollToEnd() {
@@ -747,8 +795,12 @@ Item {
       root.replaceMessages(event.messages || [])
       root.connected = true
       root.thinking = false
+      root.activeExecutionId = ""
       root.modelChangePending = false
       root.lastTurnFailed = false
+      root.errorDetails = null
+      root.errorDetailsText = ""
+      errorDetailsPopup.close()
       root.notice = event.notice || "Ready"
       root.availableModels = event.models || []
       root.updateModelSelection(event.model)
@@ -793,14 +845,21 @@ Item {
       root.appendDelta(event.itemId, event.delta)
     } else if (event.type === "message") {
       root.replaceMessage(event.itemId, event.text)
+    } else if (event.type === "replyPlaceholderRemoved") {
+      root.removeMessageById(event.itemId)
     } else if (event.type === "searching") {
       root.notice = "Searching the web…"
     } else if (event.type === "done") {
       root.streamingId = ""
       root.thinking = false
+      root.activeExecutionId = ""
       root.connected = true
       if (!root.lastTurnFailed) root.notice = "Ready"
-      Qt.callLater(function() { if (root.opened && !root.settingsOpen) prompt.forceActiveFocus() })
+      if (!root.opened && backend.running) {
+        warmShutdownTimer.restart()
+      } else {
+        Qt.callLater(function() { if (root.opened && !root.settingsOpen) prompt.forceActiveFocus() })
+      }
     } else if (event.type === "metric") {
       if (event.name === "first-token") root.lastFirstTokenMs = Number(event.durationMs)
       else if (event.name === "response") root.lastResponseMs = Number(event.durationMs)
@@ -810,9 +869,17 @@ Item {
       if (root.selectedModel) root.updateModelSelection(root.selectedModel)
       root.streamingId = ""
       root.thinking = Boolean(event.busy)
+      if (!root.thinking) root.activeExecutionId = ""
       root.lastTurnFailed = true
+      root.errorDetails = event.errorDetails || null
+      root.errorDetailsText = (event.errorDetails && event.errorDetails.summary)
+        ? String(event.errorDetails.summary)
+        : String(event.message || "")
       root.notice = String(event.message || "Something went wrong.")
       if (event.type === "fatal") root.connected = false
+      if (!root.opened && backend.running && !root.thinking) {
+        warmShutdownTimer.restart()
+      }
     }
   }
 
@@ -840,7 +907,7 @@ Item {
     id: warmShutdownTimer
     interval: root.warmTimeoutMs
     repeat: false
-    onTriggered: if (!root.opened) root.stopBackend()
+    onTriggered: if (!root.opened && !root.thinking) root.stopBackend()
   }
 
   Timer {
@@ -876,6 +943,7 @@ Item {
 
     BorderSurface {
       id: card
+      focus: true
       width: Math.min(Style.space(560), Math.max(Style.space(420), panel.width) - root.rightClearance - Style.gapsOut)
       height: Math.min(Style.space(820), Math.max(Style.space(560), panel.height) - root.topClearance - Style.gapsOut)
       anchors.top: parent.top
@@ -887,9 +955,32 @@ Item {
       radius: Style.cornerRadius
       padding: Style.spacing.panelPadding
 
+      Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_Escape) {
+          if (errorDetailsPopup.opened) errorDetailsPopup.close()
+          else if (modelPopup.opened) modelPopup.close()
+          else if (root.settingsOpen) root.closeSettings()
+          else if (root.thinking) root.interrupt()
+          else root.dismiss()
+          event.accepted = true
+        } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_W) {
+          root.dismiss()
+          event.accepted = true
+        } else if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_N) {
+          root.newChat()
+          event.accepted = true
+        } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Comma) {
+          root.toggleSettings()
+          event.accepted = true
+        }
+      }
+
       MouseArea {
         anchors.fill: parent
-        onClicked: if (modelPopup.opened) modelPopup.close()
+        onClicked: {
+          if (modelPopup.opened) modelPopup.close()
+          if (errorDetailsPopup.opened) errorDetailsPopup.close()
+        }
       }
 
       Column {
@@ -1100,6 +1191,9 @@ Item {
           Keys.onPressed: function(event) {
             if (event.key === Qt.Key_Escape) {
               root.closeSettings()
+              event.accepted = true
+            } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_W) {
+              root.dismiss()
               event.accepted = true
             } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Comma) {
               root.closeSettings()
@@ -2003,7 +2097,140 @@ Item {
             spacing: Style.space(6)
 
             Button {
-              visible: root.lastTurnFailed && root.connected && root.openRouterConfigured && !root.thinking && root.lastRequest !== ""
+              visible: root.thinking
+              text: "Stop"
+              bordered: true
+              foreground: root.foreground
+              accent: root.urgent
+              fontFamily: Style.font.family
+              fontSize: Style.font.caption
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(2)
+              tooltipText: "Stop response (Esc)"
+              onClicked: root.interrupt()
+            }
+
+            Button {
+              id: errorDetailsButton
+              visible: root.lastTurnFailed && !root.thinking && root.errorDetailsText !== ""
+              text: "Details"
+              bordered: true
+              selected: errorDetailsPopup.opened
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: Style.font.family
+              fontSize: Style.font.caption
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(2)
+              tooltipText: "Inspect error diagnostics"
+              onClicked: {
+                if (errorDetailsPopup.opened) errorDetailsPopup.close()
+                else errorDetailsPopup.open()
+              }
+
+              Popup {
+                id: errorDetailsPopup
+                x: Math.min(0, errorDetailsButton.width - width)
+                y: -height - Style.space(6)
+                width: Math.min(Style.space(440), card.width - Style.space(32))
+                padding: Style.space(10)
+                modal: false
+                focus: true
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+                background: BorderSurface {
+                  color: Color.popups.background
+                  borderSpec: root.borderSpec
+                  radius: Style.cornerRadius
+                }
+
+                contentItem: Column {
+                  width: errorDetailsPopup.availableWidth
+                  spacing: Style.space(8)
+
+                  Item {
+                    width: parent.width
+                    height: Style.space(24)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      anchors.left: parent.left
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: "Error Details"
+                      color: root.foreground
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: true
+                    }
+
+                    Row {
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(6)
+
+                      Button {
+                        text: "Copy"
+                        bordered: true
+                        foreground: root.foreground
+                        accent: root.accent
+                        fontFamily: Style.font.family
+                        fontSize: Style.font.caption
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(2)
+                        tooltipText: "Copy error diagnostics"
+                        onClicked: root.copyToClipboard(root.errorDetailsText, "Error details")
+                      }
+
+                      PanelActionButton {
+                        size: Style.space(22)
+                        iconText: "󰅖"
+                        tooltipText: "Close details (Esc)"
+                        foreground: root.dim
+                        hoverColor: root.foreground
+                        fontFamily: Style.font.family
+                        fontSize: Style.font.caption
+                        onClicked: errorDetailsPopup.close()
+                      }
+                    }
+                  }
+
+                  Rectangle {
+                    width: parent.width
+                    height: 1
+                    color: Color.popups.border
+                  }
+
+                  Flickable {
+                    width: parent.width
+                    height: Math.min(Style.space(200), Math.max(Style.space(56), errorDetailsEdit.contentHeight + Style.space(8)))
+                    contentWidth: width
+                    contentHeight: errorDetailsEdit.contentHeight + Style.space(8)
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    interactive: contentHeight > height
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    TextEdit {
+                      id: errorDetailsEdit
+                      width: parent.width
+                      text: root.errorDetailsText
+                      readOnly: true
+                      selectByMouse: true
+                      wrapMode: TextEdit.Wrap
+                      textFormat: TextEdit.PlainText
+                      color: root.foreground
+                      selectionColor: Style.selectionFillFor(root.foreground, root.accent)
+                      selectedTextColor: root.foreground
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                }
+              }
+            }
+
+            Button {
+              visible: root.lastTurnFailed && root.connected && root.openRouterConfigured && !root.thinking && root.lastUserMessageId !== ""
               text: "Retry"
               bordered: true
               foreground: root.foreground
@@ -2097,10 +2324,14 @@ Item {
             Keys.priority: Keys.BeforeItem
             Keys.onPressed: function(event) {
               if (event.key === Qt.Key_Escape) {
-                if (modelPopup.opened) modelPopup.close()
+                if (errorDetailsPopup.opened) errorDetailsPopup.close()
+                else if (modelPopup.opened) modelPopup.close()
                 else if (root.settingsOpen) root.closeSettings()
                 else if (root.thinking) root.interrupt()
                 else root.dismiss()
+                event.accepted = true
+              } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_W) {
+                root.dismiss()
                 event.accepted = true
               } else if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_N) {
                 root.newChat()

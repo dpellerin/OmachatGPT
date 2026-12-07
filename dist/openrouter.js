@@ -142,25 +142,122 @@ const WEB_SEARCH_TOOL = {
         },
     },
 };
-function extractErrorMessage(status, bodyText) {
+export class OpenRouterError extends Error {
+    status;
+    rawBody;
+    details;
+    constructor(message, status, rawBody, details) {
+        super(message);
+        this.name = "OpenRouterError";
+        this.status = status;
+        this.rawBody = rawBody;
+        this.details = details;
+    }
+}
+export function extractOpenRouterError(status, bodyText) {
     let detail = "";
+    let provider;
+    let errorType;
+    let providerCode;
+    let upstreamMessage;
     try {
         const parsed = JSON.parse(bodyText);
-        detail = parsed.error?.message || "";
+        const err = parsed.error;
+        if (err && typeof err === "object") {
+            if (typeof err.message === "string")
+                detail = err.message.trim();
+            const metadata = err.metadata;
+            if (metadata && typeof metadata === "object") {
+                if (typeof metadata.provider_name === "string" && metadata.provider_name.trim()) {
+                    provider = metadata.provider_name.trim();
+                }
+                if (typeof metadata.error_type === "string" && metadata.error_type.trim()) {
+                    errorType = metadata.error_type.trim();
+                }
+                if (typeof metadata.provider_code === "string" && metadata.provider_code.trim()) {
+                    providerCode = metadata.provider_code.trim();
+                }
+                else if (typeof metadata.provider_code === "number") {
+                    providerCode = String(metadata.provider_code);
+                }
+                if (typeof metadata.raw === "string" && metadata.raw.trim()) {
+                    const trimmedRaw = metadata.raw.trim();
+                    let upstream = null;
+                    try {
+                        const candidate = JSON.parse(trimmedRaw);
+                        if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+                            upstream = candidate;
+                        }
+                    }
+                    catch {
+                        upstream = null;
+                    }
+                    if (upstream) {
+                        const nestedError = upstream.error;
+                        const reason = (nestedError && typeof nestedError === "object" && typeof nestedError.message === "string"
+                            ? nestedError.message
+                            : undefined) ||
+                            (typeof upstream.message === "string" ? upstream.message : undefined) ||
+                            (typeof upstream.detail === "string" ? upstream.detail : undefined) ||
+                            (typeof upstream.error === "string" ? upstream.error : undefined);
+                        if (reason && reason.trim()) {
+                            upstreamMessage = reason.trim();
+                        }
+                    }
+                    else if (!trimmedRaw.startsWith("{")) {
+                        upstreamMessage = trimmedRaw;
+                    }
+                }
+            }
+            if (!errorType && typeof err.type === "string" && err.type.trim()) {
+                errorType = err.type.trim();
+            }
+            if (!providerCode && (typeof err.code === "string" || typeof err.code === "number")) {
+                const codeStr = String(err.code).trim();
+                if (codeStr)
+                    providerCode = codeStr;
+            }
+        }
     }
     catch {
         detail = bodyText.trim();
     }
+    let message;
     if (status === 401 || status === 403 || /invalid.*key|unauthorized|auth/i.test(detail)) {
-        return new Error("OpenRouter API key is missing or invalid. Check your key in OmachatGPT Settings.");
+        message = "OpenRouter API key is missing or invalid. Check your key in OmachatGPT Settings.";
     }
-    if (status === 402 || /insufficient.*credit|balance/i.test(detail)) {
-        return new Error("Your OpenRouter account is out of credits. Top up at openrouter.ai and try again.");
+    else if (status === 402 || /insufficient.*credit|balance/i.test(detail)) {
+        message = "Your OpenRouter account is out of credits. Top up at openrouter.ai and try again.";
     }
-    if (status === 429 || /rate.?limit/i.test(detail)) {
-        return new Error("OpenRouter rate limit reached. Wait a moment or try another model.");
+    else if (status === 429 || /rate.?limit/i.test(detail)) {
+        message = "OpenRouter rate limit reached. Wait a moment or try another model.";
     }
-    return new Error(detail || `OpenRouter request failed (HTTP ${status}).`);
+    else {
+        message = detail || `OpenRouter request failed (HTTP ${status}).`;
+    }
+    if (!upstreamMessage && detail && detail !== message) {
+        upstreamMessage = detail;
+    }
+    const lines = [message];
+    if (status > 0)
+        lines.push(`HTTP status: ${status}`);
+    if (provider)
+        lines.push(`Provider: ${provider}`);
+    if (errorType)
+        lines.push(`Error type: ${errorType}`);
+    if (providerCode)
+        lines.push(`Provider code: ${providerCode}`);
+    if (upstreamMessage && upstreamMessage !== message)
+        lines.push(`Upstream message: ${upstreamMessage}`);
+    const details = {
+        ...(status > 0 ? { status } : {}),
+        ...(provider ? { provider } : {}),
+        ...(errorType ? { errorType } : {}),
+        ...(providerCode ? { providerCode } : {}),
+        ...(upstreamMessage ? { upstreamMessage } : {}),
+        summary: lines.join("\n"),
+    };
+    return new OpenRouterError(message, status, bodyText, details);
 }
 async function runSingleStream(options, extraBody, emitContentDeltas) {
     const fetchFn = options.fetchImpl || globalThis.fetch;
@@ -188,10 +285,7 @@ async function runSingleStream(options, extraBody, emitContentDeltas) {
     });
     if (!response.ok) {
         const errorBody = await response.text().catch(() => "");
-        const err = extractErrorMessage(response.status, errorBody);
-        err.status = response.status;
-        err.rawBody = errorBody;
-        throw err;
+        throw extractOpenRouterError(response.status, errorBody);
     }
     if (!response.body) {
         throw new Error("OpenRouter returned an empty response stream.");
@@ -237,7 +331,9 @@ async function runSingleStream(options, extraBody, emitContentDeltas) {
             return;
         }
         if (parsed.error?.message) {
-            throw new Error(parsed.error.message);
+            const code = parsed.error.code;
+            const status = typeof code === "number" && code >= 400 && code < 600 ? code : 0;
+            throw extractOpenRouterError(status, payload);
         }
         const choice = parsed.choices?.[0];
         if (!choice)

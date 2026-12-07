@@ -5,7 +5,9 @@ import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {
   DEFAULT_OPENROUTER_MODELS,
+  extractOpenRouterError,
   loadOpenRouterConfig,
+  OpenRouterError,
   parseOpenRouterModels,
   saveOpenRouterConfig,
   streamOpenRouterTurn,
@@ -99,4 +101,99 @@ test("streamOpenRouterTurn retries without tools when a provider rejects tool de
   assert.equal("tools" in (bodies[1] || {}), false);
   assert.equal(deltas.join(""), "Plain reply");
   assert.equal(result, "Plain reply");
+});
+
+test("extractOpenRouterError surfaces friendly recovery messages and structured diagnostics", () => {
+  const badKey = extractOpenRouterError(401, JSON.stringify({error: {message: "Invalid API key"}}));
+  assert.ok(badKey instanceof OpenRouterError);
+  assert.match(badKey.message, /OpenRouter API key is missing or invalid/i);
+  assert.equal(badKey.status, 401);
+  assert.equal(badKey.details.status, 401);
+  assert.equal(badKey.details.upstreamMessage, "Invalid API key");
+  assert.match(badKey.details.summary, /HTTP status: 401/);
+
+  const noCredits = extractOpenRouterError(402, JSON.stringify({error: {message: "Insufficient credits"}}));
+  assert.match(noCredits.message, /out of credits/i);
+  assert.equal(noCredits.details.status, 402);
+
+  const rateLimited = extractOpenRouterError(
+    429,
+    JSON.stringify({
+      error: {
+        message: "Rate limit exceeded",
+        metadata: {
+          provider_name: "DeepInfra",
+          error_type: "rate_limit_error",
+          provider_code: "429_rpm",
+          raw: JSON.stringify({error: {message: "Requests per minute limit reached"}}),
+        },
+      },
+    }),
+  );
+  assert.match(rateLimited.message, /rate limit reached/i);
+  assert.equal(rateLimited.details.status, 429);
+  assert.equal(rateLimited.details.provider, "DeepInfra");
+  assert.equal(rateLimited.details.errorType, "rate_limit_error");
+  assert.equal(rateLimited.details.providerCode, "429_rpm");
+  assert.equal(rateLimited.details.upstreamMessage, "Requests per minute limit reached");
+  assert.match(rateLimited.details.summary, /Provider: DeepInfra/);
+  assert.match(rateLimited.details.summary, /Error type: rate_limit_error/);
+  assert.match(rateLimited.details.summary, /Provider code: 429_rpm/);
+  assert.match(rateLimited.details.summary, /Requests per minute limit reached/);
+
+  const echoedJson = extractOpenRouterError(
+    502,
+    JSON.stringify({
+      error: {
+        message: "Provider returned error",
+        metadata: {
+          provider_name: "UpstreamX",
+          raw: JSON.stringify({echoedPrompt: "secret user text"}),
+        },
+      },
+    }),
+  );
+  assert.equal(echoedJson.message, "Provider returned error");
+  assert.equal(echoedJson.details.provider, "UpstreamX");
+  assert.doesNotMatch(echoedJson.details.summary, /secret user text/);
+});
+
+test("streamOpenRouterTurn throws OpenRouterError with structured details on HTTP error", async () => {
+  const fakeFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        error: {
+          message: "Upstream overloaded",
+          metadata: {
+            provider_name: "Together",
+            error_type: "server_error",
+            provider_code: "503_busy",
+            raw: JSON.stringify({message: "Model temporarily overloaded"}),
+          },
+        },
+      }),
+      {status: 503, headers: {"Content-Type": "application/json"}},
+    );
+
+  await assert.rejects(
+    streamOpenRouterTurn({
+      key: "test-key",
+      model: "deepseek/deepseek-v4.1-flash",
+      instructions: "Be helpful.",
+      messages: [{id: "u1", role: "user", text: "Hi"}],
+      signal: new AbortController().signal,
+      onDelta: () => {},
+      onSearching: () => {},
+      fetchImpl: fakeFetch,
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof OpenRouterError);
+      assert.equal(err.details.status, 503);
+      assert.equal(err.details.provider, "Together");
+      assert.equal(err.details.errorType, "server_error");
+      assert.equal(err.details.providerCode, "503_busy");
+      assert.equal(err.details.upstreamMessage, "Model temporarily overloaded");
+      return true;
+    },
+  );
 });

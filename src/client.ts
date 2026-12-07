@@ -78,14 +78,24 @@ export function conversationTitle(text: string): string {
   return title.charAt(0).toUpperCase() + title.slice(1);
 }
 
+interface ActiveExecution {
+  id: string;
+  itemId: string;
+  controller: AbortController;
+  streamedText: string;
+}
+
 export class ChatClient extends EventEmitter {
   private options: ChatClientOptions;
   private threadId: string | null = null;
-  private turnId: string | null = null;
-  private turnStarting = false;
+  private activeExecution: ActiveExecution | null = null;
   private mutationPending = false;
+  private closing = false;
   get busy(): boolean {
-    return this.turnStarting || !!this.turnId || this.mutationPending;
+    return this.activeExecution !== null || this.mutationPending;
+  }
+  get activeExecutionId(): string | null {
+    return this.activeExecution?.id ?? null;
   }
   private citationSources = new Map<string, CitationSource>();
   private citationStream = new StreamingCitationResolver();
@@ -95,7 +105,6 @@ export class ChatClient extends EventEmitter {
   private models: ModelOption[] = [];
   private model = "";
   private messages: ChatMessage[] = [];
-  private openRouterAbort: AbortController | null = null;
 
   constructor(options: ChatClientOptions = {}) {
     super();
@@ -203,7 +212,7 @@ export class ChatClient extends EventEmitter {
     this.mutationPending = true;
     try {
       this.threadId = `openrouter-${randomUUID()}`;
-      this.turnId = null;
+      this.activeExecution = null;
       this.messages = [];
       if (this.model) {
         await saveState(this.threadId, this.model, undefined, this.messages);
@@ -245,106 +254,155 @@ export class ChatClient extends EventEmitter {
     };
   }
 
-  async send(text: string): Promise<void> {
+  private beginExecution(executionId: string): ActiveExecution {
+    this.emit("model", this.model);
+    this.citationSources.clear();
+    this.citationStream.reset();
+    this.linkStream.reset();
+
+    const execution: ActiveExecution = {
+      id: executionId,
+      itemId: `or-msg-${randomUUID()}`,
+      controller: new AbortController(),
+      streamedText: "",
+    };
+    this.activeExecution = execution;
+    void this.runOpenRouterTurn(execution);
+    return execution;
+  }
+
+  async send(
+    text: string,
+    userMessageId: string = randomUUID(),
+    executionId: string = randomUUID(),
+  ): Promise<{executionId: string; userMessageId: string}> {
     if (this.busy) throw new Error("Wait for the current response or change to finish.");
     if (!this.openRouterConfig.key) {
       throw new Error("OpenRouter API key is required. Add your key in OmachatGPT Settings.");
     }
     if (!this.threadId || !this.model) throw new Error("Chat is not ready.");
 
-    this.emit("model", this.model);
-    this.turnStarting = true;
-    this.citationSources.clear();
-    this.citationStream.reset();
-    this.linkStream.reset();
-
-    const userMessage: ChatMessage = {id: randomUUID(), role: "user", text};
+    const userMessage: ChatMessage = {id: userMessageId, role: "user", text};
     this.messages.push(userMessage);
-    const turnId = `or-turn-${randomUUID()}`;
-    const itemId = `or-msg-${randomUUID()}`;
-    const controller = new AbortController();
-    this.openRouterAbort = controller;
-    this.turnId = turnId;
-    this.turnStarting = false;
-    void this.runOpenRouterTurn(itemId, controller);
+    this.beginExecution(executionId);
+    return {executionId, userMessageId};
   }
 
-  private async runOpenRouterTurn(itemId: string, controller: AbortController): Promise<void> {
-    let streamedText = "";
+  async retry(
+    userMessageId?: string,
+    executionId: string = randomUUID(),
+  ): Promise<{executionId: string; userMessageId: string}> {
+    if (this.busy) throw new Error("Wait for the current response or change to finish.");
+    if (!this.openRouterConfig.key) {
+      throw new Error("OpenRouter API key is required. Add your key in OmachatGPT Settings.");
+    }
+    if (!this.threadId || !this.model) throw new Error("Chat is not ready.");
+
+    const last = this.messages.at(-1);
+    if (!last || last.role !== "user" || (userMessageId && last.id !== userMessageId)) {
+      throw new Error("There is no failed message to retry.");
+    }
+    this.beginExecution(executionId);
+    return {executionId, userMessageId: last.id};
+  }
+
+  private async runOpenRouterTurn(execution: ActiveExecution): Promise<void> {
+    const executionId = execution.id;
     try {
       const fullText = await streamOpenRouterTurn({
         key: this.openRouterConfig.key,
         model: this.model,
         instructions: CHAT_INSTRUCTIONS,
         messages: [...this.messages],
-        signal: controller.signal,
+        signal: execution.controller.signal,
         fetchImpl: this.options.openRouterFetch,
         onSearching: () => {
-          if (this.openRouterAbort === controller) this.emit("searching");
+          if (this.activeExecution?.id === executionId) {
+            this.emit("searching", executionId);
+          }
         },
         onCitation: (source) => {
-          this.citationSources.set(source.refId, source);
+          if (this.activeExecution?.id === executionId) {
+            this.citationSources.set(source.refId, source);
+          }
         },
         onDelta: (rawDelta) => {
-          if (this.openRouterAbort !== controller) return;
-          streamedText += rawDelta;
+          if (this.activeExecution?.id !== executionId) return;
+          execution.streamedText += rawDelta;
           const citationDelta = this.citationStream.push(rawDelta, this.citationSources.values());
           const delta = this.linkStream.push(citationDelta);
-          if (delta) this.emit("delta", delta, itemId);
+          if (delta) this.emit("delta", delta, execution.itemId, executionId);
         },
       });
-      if (this.openRouterAbort !== controller) return;
-      this.citationStream.reset();
-      this.linkStream.reset();
-      const normalized = normalizeAssistantText(fullText || streamedText, this.citationSources.values());
-      if (normalized) {
-        this.messages.push({id: itemId, role: "assistant", text: normalized});
-        if (this.threadId) {
-          await saveState(this.threadId, this.model, undefined, this.messages);
-        }
-        this.emit("message", itemId, normalized);
-      }
-      this.openRouterAbort = null;
-      this.turnId = null;
-      this.turnStarting = false;
-      this.emit("done");
+      await this.finishTurn(executionId, {type: "completed", fullText});
     } catch (error) {
-      if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
-        if (streamedText.trim()) {
-          const normalized = normalizeAssistantText(streamedText, this.citationSources.values());
-          this.messages.push({id: itemId, role: "assistant", text: normalized});
-          if (this.threadId) {
-            await saveState(this.threadId, this.model, undefined, this.messages);
-          }
-        }
-        if (this.openRouterAbort === controller) {
-          this.openRouterAbort = null;
-          this.turnId = null;
-          this.turnStarting = false;
-          this.emit("done");
-        }
+      if (execution.controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+        await this.finishTurn(executionId, {type: "stopped"});
         return;
       }
-      if (this.openRouterAbort === controller) {
-        this.openRouterAbort = null;
-        this.turnId = null;
-        this.turnStarting = false;
-        this.emit("error", error instanceof Error ? error : new Error(String(error)));
-      }
+      await this.finishTurn(executionId, {
+        type: "failed",
+        error: error instanceof Error ? error : new Error(String(error)),
+      });
     }
   }
 
-  async interrupt(): Promise<void> {
-    if (this.openRouterAbort) {
-      const controller = this.openRouterAbort;
-      controller.abort();
+  private async finishTurn(
+    executionId: string,
+    outcome: {type: "completed"; fullText: string} | {type: "stopped"} | {type: "failed"; error: Error},
+  ): Promise<void> {
+    if (!this.activeExecution || this.activeExecution.id !== executionId) return;
+    const execution = this.activeExecution;
+    this.activeExecution = null;
+
+    if (outcome.type === "stopped") {
+      execution.controller.abort();
     }
+
+    this.citationStream.reset();
+    this.linkStream.reset();
+
+    if (outcome.type === "failed") {
+      if (!this.closing) {
+        this.emit("error", outcome.error, executionId);
+      }
+      return;
+    }
+
+    const rawText = outcome.type === "completed" ? outcome.fullText || execution.streamedText : execution.streamedText;
+    const normalized = normalizeAssistantText(rawText, this.citationSources.values());
+    if (normalized) {
+      this.messages.push({id: execution.itemId, role: "assistant", text: normalized});
+    }
+
+    this.mutationPending = true;
+    try {
+      if (this.threadId) {
+        await saveState(this.threadId, this.model, undefined, this.messages);
+      }
+    } finally {
+      this.mutationPending = false;
+    }
+
+    if (this.closing) return;
+    if (normalized) {
+      this.emit("message", execution.itemId, normalized, executionId);
+    } else if (execution.streamedText.length > 0) {
+      this.emit("replyPlaceholderRemoved", execution.itemId, executionId);
+    }
+    this.emit("done", executionId);
+  }
+
+  async interrupt(executionId?: string): Promise<void> {
+    if (!this.activeExecution) return;
+    if (executionId && this.activeExecution.id !== executionId) return;
+    await this.finishTurn(this.activeExecution.id, {type: "stopped"});
   }
 
   async close(): Promise<void> {
-    if (this.openRouterAbort) {
-      this.openRouterAbort.abort();
-      this.openRouterAbort = null;
+    this.closing = true;
+    if (this.activeExecution) {
+      await this.finishTurn(this.activeExecution.id, {type: "stopped"});
     }
   }
 }

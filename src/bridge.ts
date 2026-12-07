@@ -1,81 +1,176 @@
 #!/usr/bin/env node
+import {randomUUID} from "node:crypto";
 import {createInterface} from "node:readline";
 import {performance} from "node:perf_hooks";
 import {ChatClient} from "./client.js";
+import {OpenRouterError} from "./openrouter.js";
 import {friendlyError} from "./state.js";
+import type {ErrorDetails} from "./types.js";
 
 type BridgeCommand =
-  | {type: "send"; text?: string}
+  | {type: "send"; text?: string; itemId?: string; executionId?: string}
+  | {type: "retry"; itemId?: string; executionId?: string}
   | {type: "newChat"}
   | {type: "selectModel"; model?: string}
   | {type: "reloadConfig"}
   | {type: "saveOpenRouterConfig"; key?: string; models?: Array<{model: string; displayName?: string}> | string}
   | {type: "saveShortcut"; shortcut?: string}
-  | {type: "interrupt"}
+  | {type: "interrupt"; executionId?: string}
   | {type: "close"};
 
 function emit(event: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(event)}\n`);
 }
 
+function extractDetails(error: unknown): ErrorDetails | undefined {
+  if (error instanceof OpenRouterError) return error.details;
+  if (error && typeof error === "object" && "details" in error) {
+    const details = (error as {details?: unknown}).details;
+    if (details && typeof details === "object" && typeof (details as ErrorDetails).summary === "string") {
+      return details as ErrorDetails;
+    }
+  }
+  return undefined;
+}
+
 const client = new ChatClient();
 let turnStartedAt = 0;
 let firstTokenSeen = false;
+let activeExecutionId: string | null = null;
 let pendingDelta = "";
 let pendingItemId = "";
+let pendingExecutionId = "";
 let deltaTimer: NodeJS.Timeout | null = null;
 
-function metric(name: string, startedAt: number): void {
+function metric(name: string, startedAt: number, executionId?: string): void {
   if (startedAt <= 0) return;
-  emit({type: "metric", name, durationMs: Math.max(0, Math.round(performance.now() - startedAt))});
+  emit({
+    type: "metric",
+    name,
+    durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    ...(executionId ? {executionId} : {}),
+  });
+}
+
+function clearPendingDelta(): void {
+  if (deltaTimer) clearTimeout(deltaTimer);
+  deltaTimer = null;
+  pendingDelta = "";
+  pendingItemId = "";
+  pendingExecutionId = "";
 }
 
 function flushDelta(): void {
   if (deltaTimer) clearTimeout(deltaTimer);
   deltaTimer = null;
   if (!pendingDelta) return;
+  if (pendingExecutionId && activeExecutionId && pendingExecutionId !== activeExecutionId) {
+    clearPendingDelta();
+    return;
+  }
   if (!firstTokenSeen) {
     firstTokenSeen = true;
-    metric("first-token", turnStartedAt);
+    metric("first-token", turnStartedAt, pendingExecutionId || undefined);
   }
-  emit({type: "delta", delta: pendingDelta, itemId: pendingItemId});
+  emit({
+    type: "delta",
+    delta: pendingDelta,
+    itemId: pendingItemId,
+    ...(pendingExecutionId ? {executionId: pendingExecutionId} : {}),
+  });
   pendingDelta = "";
   pendingItemId = "";
+  pendingExecutionId = "";
 }
 
-client.on("delta", (delta: string, itemId: string) => {
-  if (pendingItemId && pendingItemId !== itemId) flushDelta();
+function isStaleExecution(executionId?: string): boolean {
+  return Boolean(executionId && activeExecutionId && executionId !== activeExecutionId);
+}
+
+client.on("delta", (delta: string, itemId: string, executionId?: string) => {
+  if (isStaleExecution(executionId)) return;
+  if ((pendingItemId && pendingItemId !== itemId) || (pendingExecutionId && executionId && pendingExecutionId !== executionId)) {
+    flushDelta();
+  }
   pendingItemId = itemId;
+  pendingExecutionId = executionId || "";
   pendingDelta += delta;
   if (!deltaTimer) deltaTimer = setTimeout(flushDelta, 16);
 });
-client.on("message", (itemId: string, text: string) => {
+client.on("message", (itemId: string, text: string, executionId?: string) => {
+  if (isStaleExecution(executionId)) return;
   flushDelta();
-  emit({type: "message", itemId, text});
+  emit({type: "message", itemId, text, ...(executionId ? {executionId} : {})});
 });
-client.on("done", () => {
+client.on("replyPlaceholderRemoved", (itemId: string, executionId?: string) => {
+  if (isStaleExecution(executionId)) return;
+  clearPendingDelta();
+  emit({type: "replyPlaceholderRemoved", itemId, ...(executionId ? {executionId} : {})});
+});
+client.on("done", (executionId?: string) => {
+  if (isStaleExecution(executionId)) return;
   flushDelta();
-  metric("response", turnStartedAt);
-  emit({type: "done"});
+  metric("response", turnStartedAt, executionId);
+  if (!executionId || executionId === activeExecutionId) {
+    activeExecutionId = null;
+  }
+  emit({type: "done", ...(executionId ? {executionId} : {})});
 });
-client.on("searching", () => emit({type: "searching"}));
+client.on("searching", (executionId?: string) => {
+  if (isStaleExecution(executionId)) return;
+  emit({type: "searching", ...(executionId ? {executionId} : {})});
+});
 client.on("model", (model: string) => emit({type: "activeModel", model}));
-client.on("error", (error: Error) => {
+client.on("error", (error: Error, executionId?: string) => {
+  if (isStaleExecution(executionId)) return;
   flushDelta();
-  emit({type: "error", message: friendlyError(error), busy: client.busy});
+  if (!client.busy && (!executionId || executionId === activeExecutionId)) {
+    activeExecutionId = null;
+  }
+  const errorDetails = extractDetails(error);
+  emit({
+    type: "error",
+    message: friendlyError(error),
+    busy: client.busy,
+    ...(executionId ? {executionId} : {}),
+    ...(errorDetails ? {errorDetails} : {}),
+  });
 });
 client.on("fatal", (error: Error) => {
   flushDelta();
-  emit({type: "fatal", message: friendlyError(error)});
+  const errorDetails = extractDetails(error);
+  emit({type: "fatal", message: friendlyError(error), ...(errorDetails ? {errorDetails} : {})});
 });
 
 async function handle(command: BridgeCommand): Promise<void> {
   if (command.type === "send") {
     const text = String(command.text || "").trim();
     if (text) {
+      const executionId = command.executionId ? String(command.executionId) : randomUUID();
+      const itemId = command.itemId ? String(command.itemId) : randomUUID();
+      activeExecutionId = executionId;
       turnStartedAt = performance.now();
       firstTokenSeen = false;
-      await client.send(text);
+      try {
+        await client.send(text, itemId, executionId);
+      } catch (error) {
+        if (activeExecutionId === executionId) activeExecutionId = null;
+        throw error;
+      }
+    }
+    return;
+  }
+  if (command.type === "retry") {
+    const executionId = command.executionId ? String(command.executionId) : randomUUID();
+    const itemId = command.itemId ? String(command.itemId) : undefined;
+    activeExecutionId = executionId;
+    turnStartedAt = performance.now();
+    firstTokenSeen = false;
+    try {
+      await client.retry(itemId, executionId);
+    } catch (error) {
+      if (activeExecutionId === executionId) activeExecutionId = null;
+      throw error;
     }
     return;
   }
@@ -142,7 +237,7 @@ async function handle(command: BridgeCommand): Promise<void> {
     return;
   }
   if (command.type === "interrupt") {
-    await client.interrupt();
+    await client.interrupt(command.executionId ? String(command.executionId) : undefined);
     return;
   }
   if (command.type === "close") await shutdown("command");
@@ -169,7 +264,13 @@ input.on("line", (line) => {
     return;
   }
   void handle(command).catch((error: unknown) => {
-    emit({type: "error", message: friendlyError(error), busy: client.busy});
+    const errorDetails = extractDetails(error);
+    emit({
+      type: "error",
+      message: friendlyError(error),
+      busy: client.busy,
+      ...(errorDetails ? {errorDetails} : {}),
+    });
   });
 });
 process.on("SIGINT", () => void shutdown("SIGINT"));
