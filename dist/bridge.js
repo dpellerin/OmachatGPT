@@ -156,14 +156,17 @@ client.on("fatal", (error) => {
 async function handle(command) {
     if (command.type === "send") {
         const text = String(command.text || "").trim();
-        if (text) {
+        const attachmentIds = Array.isArray(command.attachmentIds)
+            ? command.attachmentIds.map((id) => String(id || "")).filter(Boolean)
+            : [];
+        if (text || attachmentIds.length > 0) {
             const executionId = command.executionId ? String(command.executionId) : randomUUID();
             const itemId = command.itemId ? String(command.itemId) : randomUUID();
             activeExecutionId = executionId;
             turnStartedAt = performance.now();
             firstTokenSeen = false;
             try {
-                await client.send(text, itemId, executionId);
+                await client.send(text, itemId, executionId, attachmentIds);
             }
             catch (error) {
                 if (activeExecutionId === executionId)
@@ -171,6 +174,28 @@ async function handle(command) {
                 throw error;
             }
         }
+        return;
+    }
+    if (command.type === "stageImageFiles") {
+        const rawPaths = Array.isArray(command.paths)
+            ? command.paths
+                .map((p) => String(p || "").trim())
+                .filter(Boolean)
+                .map((p) => (p.startsWith("file://") ? decodeURIComponent(p.replace(/^file:\/\//, "")) : p))
+            : [];
+        const existingCount = typeof command.existingCount === "number" ? command.existingCount : 0;
+        const result = await client.stageImageFiles(rawPaths, existingCount);
+        emit({
+            type: "imagesStaged",
+            attachments: result.accepted,
+            ...(result.notice ? { notice: result.notice } : {}),
+        });
+        return;
+    }
+    if (command.type === "discardStagedImage") {
+        const id = String(command.attachmentId || "").trim();
+        if (id)
+            client.discardStagedImage(id);
         return;
     }
     if (command.type === "retry") {

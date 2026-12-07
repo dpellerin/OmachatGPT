@@ -57,11 +57,16 @@ export function latestMessagePreview(messages: ChatMessage[]): string {
     const message = messages[i];
     if (!message || (message.role !== "user" && message.role !== "assistant")) continue;
     const collapsed = normalizeWhitespace(message.text);
-    if (!collapsed) continue;
-    if (collapsed.length <= MAX_PREVIEW_LENGTH) return collapsed;
-    const sliced = collapsed.slice(0, MAX_PREVIEW_LENGTH - 1);
-    const trimmed = sliced.replace(/\s+\S*$/, "");
-    return `${trimmed || sliced}…`;
+    if (collapsed) {
+      if (collapsed.length <= MAX_PREVIEW_LENGTH) return collapsed;
+      const sliced = collapsed.slice(0, MAX_PREVIEW_LENGTH - 1);
+      const trimmed = sliced.replace(/\s+\S*$/, "");
+      return `${trimmed || sliced}…`;
+    }
+    const attachmentCount = message.attachments?.length ?? 0;
+    if (attachmentCount > 0) {
+      return attachmentCount === 1 ? "Image" : `${attachmentCount} images`;
+    }
   }
   return "";
 }

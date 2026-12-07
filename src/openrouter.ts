@@ -1,7 +1,8 @@
 import {chmod, mkdir, readFile, rename, writeFile} from "node:fs/promises";
 import {dirname, join} from "node:path";
-import type {ChatMessage, ErrorDetails, ModelOption} from "./types.js";
+import type {ChatMessage, ErrorDetails, ImageAttachment, ModelOption} from "./types.js";
 import type {CitationSource} from "./render.js";
+import {ImageAttachmentLimits} from "./images.js";
 import {stateDir} from "./state.js";
 
 export const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
@@ -173,6 +174,7 @@ export interface OpenRouterStreamOptions {
   onCitation?: (source: CitationSource) => void;
   onReasoning?: (reasoning: string) => void;
   fetchImpl?: typeof fetch;
+  attachmentDataLoader?: (attachment: ImageAttachment) => Promise<Buffer | null> | Buffer | null;
 }
 
 interface ToolCallAccumulator {
@@ -192,14 +194,32 @@ export class OpenRouterError extends Error {
   readonly status: number;
   readonly rawBody: string;
   readonly details: ErrorDetails;
+  readonly isVisionUnsupported: boolean;
 
-  constructor(message: string, status: number, rawBody: string, details: ErrorDetails) {
+  constructor(
+    message: string,
+    status: number,
+    rawBody: string,
+    details: ErrorDetails,
+    isVisionUnsupported = false,
+  ) {
     super(message);
     this.name = "OpenRouterError";
     this.status = status;
     this.rawBody = rawBody;
     this.details = details;
+    this.isVisionUnsupported = isVisionUnsupported;
   }
+}
+
+const VISION_UNSUPPORTED_PATTERN =
+  /image_url|no\s+endpoints?\b[^\n]*\b(?:image|images|vision|multimodal)|(?:does\s+not|doesn't|do\s+not|don't|cannot|can't|unable\s+to)\s+support\s+(?:image|images|vision|multimodal)|(?:image|images|vision|multimodal)(?:\s+(?:input|inputs|content|url|urls|attachments?))?\s+(?:is\s+|are\s+)?(?:not\s+supported|unsupported)|(?:unsupported|invalid)\s+(?:content|input|modality|media)(?:\s+type)?[^\n]*\b(?:image|images|vision|multimodal)|not\s+a\s+vision\s+model|text-only\s+model/i;
+
+function isVisionUnsupportedError(status: number, candidates: Array<string | undefined>): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const combined = candidates.filter((c): c is string => Boolean(c && c.trim())).join("\n");
+  if (!combined) return false;
+  return VISION_UNSUPPORTED_PATTERN.test(combined);
 }
 
 export function extractOpenRouterError(status: number, bodyText: string): OpenRouterError {
@@ -279,6 +299,13 @@ export function extractOpenRouterError(status: number, bodyText: string): OpenRo
     detail = bodyText.trim();
   }
 
+  const visionUnsupported = isVisionUnsupportedError(status, [
+    detail,
+    upstreamMessage,
+    errorType,
+    providerCode,
+  ]);
+
   let message: string;
   if (status === 401 || status === 403 || /invalid.*key|unauthorized|auth/i.test(detail)) {
     message = "OpenRouter API key is missing or invalid. Check your key in OmachatGPT Settings.";
@@ -286,6 +313,9 @@ export function extractOpenRouterError(status: number, bodyText: string): OpenRo
     message = "Your OpenRouter account is out of credits. Top up at openrouter.ai and try again.";
   } else if (status === 429 || /rate.?limit/i.test(detail)) {
     message = "OpenRouter rate limit reached. Wait a moment or try another model.";
+  } else if (visionUnsupported) {
+    message =
+      "This model doesn’t support image inputs. Switch to a vision-capable OpenRouter model and click Retry.";
   } else {
     message = detail || `OpenRouter request failed (HTTP ${status}).`;
   }
@@ -307,10 +337,108 @@ export function extractOpenRouterError(status: number, bodyText: string): OpenRo
     ...(errorType ? {errorType} : {}),
     ...(providerCode ? {providerCode} : {}),
     ...(upstreamMessage ? {upstreamMessage} : {}),
+    ...(visionUnsupported ? {isVisionUnsupported: true} : {}),
     summary: lines.join("\n"),
   };
 
-  return new OpenRouterError(message, status, bodyText, details);
+  return new OpenRouterError(message, status, bodyText, details, visionUnsupported);
+}
+
+type ResolvedAttachment =
+  | {kind: "data"; data: Buffer}
+  | {kind: "omitted"}
+  | {kind: "unavailable"};
+
+async function resolveAttachments(
+  messages: ChatMessage[],
+  currentTurnUserIndex: number,
+  attachmentDataLoader?: (attachment: ImageAttachment) => Promise<Buffer | null> | Buffer | null,
+): Promise<ResolvedAttachment[][]> {
+  const resolved: ResolvedAttachment[][] = messages.map((m) =>
+    Array.from({length: m.attachments?.length ?? 0}, () => ({kind: "omitted" as const})),
+  );
+  let combinedBytes = 0;
+
+  if (
+    currentTurnUserIndex >= 0 &&
+    currentTurnUserIndex < messages.length &&
+    messages[currentTurnUserIndex]?.role === "user"
+  ) {
+    const currentAttachments = messages[currentTurnUserIndex]?.attachments ?? [];
+    for (let i = 0; i < currentAttachments.length; i++) {
+      const attachment = currentAttachments[i]!;
+      const data = attachmentDataLoader ? await attachmentDataLoader(attachment) : null;
+      if (data) {
+        resolved[currentTurnUserIndex]![i] = {kind: "data", data};
+        combinedBytes += data.length;
+      } else {
+        resolved[currentTurnUserIndex]![i] = {kind: "unavailable"};
+      }
+    }
+  }
+
+  let replayedEarlierImages = 0;
+  let budgetExhausted = false;
+
+  for (let msgIdx = messages.length - 1; msgIdx >= 0; msgIdx--) {
+    if (msgIdx === currentTurnUserIndex) continue;
+    const message = messages[msgIdx]!;
+    const attachments = message.attachments ?? [];
+    if (message.role !== "user" || attachments.length === 0) continue;
+
+    for (let attIdx = attachments.length - 1; attIdx >= 0; attIdx--) {
+      if (budgetExhausted || replayedEarlierImages >= ImageAttachmentLimits.maxReplayedEarlierImages) {
+        resolved[msgIdx]![attIdx] = {kind: "omitted"};
+        continue;
+      }
+      const attachment = attachments[attIdx]!;
+      const data = attachmentDataLoader ? await attachmentDataLoader(attachment) : null;
+      if (!data) {
+        resolved[msgIdx]![attIdx] = {kind: "unavailable"};
+        continue;
+      }
+      if (combinedBytes + data.length <= ImageAttachmentLimits.maxCombinedReplayBytes) {
+        resolved[msgIdx]![attIdx] = {kind: "data", data};
+        combinedBytes += data.length;
+        replayedEarlierImages += 1;
+      } else {
+        resolved[msgIdx]![attIdx] = {kind: "omitted"};
+        budgetExhausted = true;
+      }
+    }
+  }
+
+  return resolved;
+}
+
+function serializeMessageContent(
+  message: ChatMessage,
+  resolvedAttachments: ResolvedAttachment[],
+): string | Array<Record<string, unknown>> {
+  const attachments = message.attachments ?? [];
+  if (message.role !== "user" || attachments.length === 0) {
+    return message.text;
+  }
+  const parts: Array<Record<string, unknown>> = [];
+  if (message.text.length > 0) {
+    parts.push({type: "text", text: message.text});
+  }
+  for (let i = 0; i < attachments.length; i++) {
+    const attachment = attachments[i]!;
+    const resolved = resolvedAttachments[i] ?? {kind: "omitted" as const};
+    if (resolved.kind === "data") {
+      const dataUrl = `data:${attachment.mediaType};base64,${resolved.data.toString("base64")}`;
+      parts.push({
+        type: "image_url",
+        image_url: {url: dataUrl},
+      });
+    } else if (resolved.kind === "omitted") {
+      parts.push({type: "text", text: "[Earlier image omitted]"});
+    } else {
+      parts.push({type: "text", text: "[Image unavailable]"});
+    }
+  }
+  return parts.length > 0 ? parts : message.text;
 }
 
 function isBeamModel(model: string): boolean {
@@ -336,6 +464,8 @@ function appendSearchGuidance(guidance: string, apiMessages: Array<Record<string
     if (msg?.role === "user") {
       if (typeof msg.content === "string") {
         msg.content = msg.content ? `${msg.content}\n\n${guidance}` : guidance;
+      } else if (Array.isArray(msg.content)) {
+        msg.content = [...msg.content, {type: "text", text: guidance}];
       } else {
         msg.content = guidance;
       }
@@ -379,11 +509,24 @@ async function runSingleStream(
     }
   }
 
+  let currentTurnUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user") {
+      currentTurnUserIndex = i;
+      break;
+    }
+  }
+  const resolvedAttachments = await resolveAttachments(
+    messages,
+    currentTurnUserIndex,
+    options.attachmentDataLoader,
+  );
+
   const apiMessages: Array<Record<string, unknown>> = [
     {role: "system", content: options.instructions},
-    ...messages.map((message) => ({
+    ...messages.map((message, idx) => ({
       role: message.role,
-      content: message.text,
+      content: serializeMessageContent(message, resolvedAttachments[idx] ?? []),
       ...(replayReasoning && message.role === "assistant" && message.reasoning ? {reasoning: message.reasoning} : {}),
     })),
   ];
@@ -584,9 +727,14 @@ export async function streamOpenRouterTurn(options: OpenRouterStreamOptions): Pr
   } catch (error) {
     const status = (error as {status?: number}).status;
     const rawBody = String((error as {rawBody?: string}).rawBody || error);
+    const isVisionUnsupported = error instanceof OpenRouterError && error.isVisionUnsupported;
     // Some open-weight providers on OpenRouter reject tool definitions with HTTP 400/404.
-    // Retry immediately as a pure chat request so the model still works seamlessly.
-    if (status === 400 || (/tool|function/i.test(rawBody) && status !== 401 && status !== 402 && status !== 429)) {
+    // Retry immediately as a pure chat request so the model still works seamlessly,
+    // unless the error is specifically a vision-unsupported error.
+    if (
+      !isVisionUnsupported &&
+      (status === 400 || (/tool|function/i.test(rawBody) && status !== 401 && status !== 402 && status !== 429))
+    ) {
       firstPass = await runWithCacheControlFallback(options, {}, true, cacheState);
     } else {
       throw error;

@@ -12,7 +12,9 @@ import {
 import type {
   ActiveStateRecord,
   ChatMessage,
+  DraftImageAttachment,
   HistoryRetention,
+  ImageAttachment,
   PersistedState,
   SavedConversation,
 } from "./types.js";
@@ -53,6 +55,66 @@ export function isValidConversationId(id: string): boolean {
   );
 }
 
+export function isValidAttachmentId(id: string): boolean {
+  return isValidConversationId(id);
+}
+
+export function attachmentFileName(attachment: Pick<ImageAttachment, "id" | "mediaType">): string {
+  const ext = attachment.mediaType === "image/png" ? "png" : "jpg";
+  return `${attachment.id}.${ext}`;
+}
+
+export function attachmentFilePath(
+  conversationId: string,
+  attachment: Pick<ImageAttachment, "id" | "mediaType">,
+  path = statePath(),
+): string | null {
+  if (!isValidConversationId(conversationId) || !isValidAttachmentId(attachment.id)) {
+    return null;
+  }
+  return join(attachmentsDir(path), conversationId, attachmentFileName(attachment));
+}
+
+export async function saveAttachment(
+  attachment: DraftImageAttachment,
+  conversationId: string,
+  path = statePath(),
+): Promise<ImageAttachment> {
+  const destPath = attachmentFilePath(conversationId, attachment, path);
+  if (!destPath) {
+    throw new Error("Invalid attachment identifier.");
+  }
+  const rootDir = dirname(path);
+  const attRoot = attachmentsDir(path);
+  const convDir = dirname(destPath);
+  await ensurePrivateDir(rootDir);
+  await ensurePrivateDir(attRoot);
+  await ensurePrivateDir(convDir);
+  await writePrivateBufferAtomic(destPath, attachment.data);
+  return {
+    id: attachment.id,
+    mediaType: attachment.mediaType,
+    width: attachment.width,
+    height: attachment.height,
+    byteSize: attachment.data.length,
+    fileName: attachmentFileName(attachment),
+  };
+}
+
+export async function loadAttachmentData(
+  conversationId: string,
+  attachment: Pick<ImageAttachment, "id" | "mediaType">,
+  path = statePath(),
+): Promise<Buffer | null> {
+  const filePath = attachmentFilePath(conversationId, attachment, path);
+  if (!filePath) return null;
+  try {
+    return await readFile(filePath);
+  } catch {
+    return null;
+  }
+}
+
 function conversationFilePath(id: string, path = statePath()): string | null {
   if (!isValidConversationId(id)) return null;
   return join(conversationsDir(path), `${id}.json`);
@@ -73,6 +135,41 @@ function normalizeRetention(value: unknown): HistoryRetention {
   return DEFAULT_RETENTION;
 }
 
+function parseAttachments(raw: unknown): ImageAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: ImageAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const candidate = item as Partial<ImageAttachment>;
+    if (
+      typeof candidate.id !== "string" ||
+      !isValidAttachmentId(candidate.id) ||
+      typeof candidate.mediaType !== "string" ||
+      !candidate.mediaType ||
+      typeof candidate.width !== "number" ||
+      candidate.width <= 0 ||
+      typeof candidate.height !== "number" ||
+      candidate.height <= 0 ||
+      typeof candidate.byteSize !== "number" ||
+      candidate.byteSize < 0
+    ) {
+      continue;
+    }
+    parsed.push({
+      id: candidate.id,
+      mediaType: candidate.mediaType,
+      width: candidate.width,
+      height: candidate.height,
+      byteSize: candidate.byteSize,
+      fileName:
+        typeof candidate.fileName === "string" && candidate.fileName
+          ? candidate.fileName
+          : attachmentFileName({id: candidate.id, mediaType: candidate.mediaType}),
+    });
+  }
+  return parsed;
+}
+
 function parseMessages(raw: unknown): ChatMessage[] {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -84,17 +181,25 @@ function parseMessages(raw: unknown): ChatMessage[] {
           ((m as ChatMessage).role === "user" || (m as ChatMessage).role === "assistant") &&
           typeof (m as ChatMessage).text === "string",
       ))
-    .map((m) => ({
-      id: m.id,
-      role: m.role,
-      text: m.text,
-      ...(m.role === "assistant" && typeof m.reasoning === "string" && m.reasoning.length > 0
-        ? {reasoning: m.reasoning}
-        : {}),
-    }));
+    .map((m) => {
+      const attachments = m.role === "user" ? parseAttachments(m.attachments) : [];
+      return {
+        id: m.id,
+        role: m.role,
+        text: m.text,
+        ...(attachments.length > 0 ? {attachments} : {}),
+        ...(m.role === "assistant" && typeof m.reasoning === "string" && m.reasoning.length > 0
+          ? {reasoning: m.reasoning}
+          : {}),
+      };
+    });
 }
 
-export function conversationTitle(text: string): string {
+export function imageFallbackLabel(count: number): string {
+  return count === 1 ? "Image" : `${count} images`;
+}
+
+export function conversationTitle(text: string, attachmentCount = 0): string {
   let title = text
     .replace(/https?:\/\/\S+/g, "")
     .replace(/[`#*_]/g, "")
@@ -104,7 +209,9 @@ export function conversationTitle(text: string): string {
     .replace(/^(?:hey[,!]?\s+|please\s+)?(?:can|could|would) you (?:please )?(?:help me |tell me |explain to me )?/i, "")
     .replace(/^(?:(?:please|help me)\s+)+/i, "")
     .replace(/[.!?]+$/, "");
-  if (!title) return "New chat";
+  if (!title) {
+    return attachmentCount > 0 ? imageFallbackLabel(attachmentCount) : "New chat";
+  }
   const words = title.split(" ");
   title = words.slice(0, 10).join(" ");
   if (title.length > 72) title = title.slice(0, 69).replace(/\s+\S*$/, "") + "…";
@@ -114,7 +221,7 @@ export function conversationTitle(text: string): string {
 
 export function derivedTitle(messages: ChatMessage[]): string {
   const firstUser = messages.find((m) => m.role === "user");
-  return firstUser ? conversationTitle(firstUser.text) : "New chat";
+  return firstUser ? conversationTitle(firstUser.text, firstUser.attachments?.length ?? 0) : "New chat";
 }
 
 async function ensurePrivateDir(dir: string): Promise<void> {
@@ -122,12 +229,12 @@ async function ensurePrivateDir(dir: string): Promise<void> {
   await chmod(dir, 0o700);
 }
 
-async function writePrivateJsonAtomic(filePath: string, data: unknown): Promise<void> {
+async function writePrivateBufferAtomic(filePath: string, data: Buffer): Promise<void> {
   const dir = dirname(filePath);
   await ensurePrivateDir(dir);
   const temporary = join(dir, `.tmp-${process.pid}-${randomUUID()}`);
   try {
-    await writeFile(temporary, `${JSON.stringify(data, null, 2)}\n`, {mode: 0o600});
+    await writeFile(temporary, data, {mode: 0o600});
     await chmod(temporary, 0o600);
     await rename(temporary, filePath);
     await chmod(filePath, 0o600);
@@ -135,6 +242,10 @@ async function writePrivateJsonAtomic(filePath: string, data: unknown): Promise<
     await unlink(temporary).catch(() => undefined);
     throw error;
   }
+}
+
+async function writePrivateJsonAtomic(filePath: string, data: unknown): Promise<void> {
+  await writePrivateBufferAtomic(filePath, Buffer.from(`${JSON.stringify(data, null, 2)}\n`, "utf8"));
 }
 
 async function readConversationFile(filePath: string): Promise<SavedConversation | null> {

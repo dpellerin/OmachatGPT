@@ -33,6 +33,51 @@ export function isValidConversationId(id) {
         !id.startsWith(".") &&
         id !== "..");
 }
+export function isValidAttachmentId(id) {
+    return isValidConversationId(id);
+}
+export function attachmentFileName(attachment) {
+    const ext = attachment.mediaType === "image/png" ? "png" : "jpg";
+    return `${attachment.id}.${ext}`;
+}
+export function attachmentFilePath(conversationId, attachment, path = statePath()) {
+    if (!isValidConversationId(conversationId) || !isValidAttachmentId(attachment.id)) {
+        return null;
+    }
+    return join(attachmentsDir(path), conversationId, attachmentFileName(attachment));
+}
+export async function saveAttachment(attachment, conversationId, path = statePath()) {
+    const destPath = attachmentFilePath(conversationId, attachment, path);
+    if (!destPath) {
+        throw new Error("Invalid attachment identifier.");
+    }
+    const rootDir = dirname(path);
+    const attRoot = attachmentsDir(path);
+    const convDir = dirname(destPath);
+    await ensurePrivateDir(rootDir);
+    await ensurePrivateDir(attRoot);
+    await ensurePrivateDir(convDir);
+    await writePrivateBufferAtomic(destPath, attachment.data);
+    return {
+        id: attachment.id,
+        mediaType: attachment.mediaType,
+        width: attachment.width,
+        height: attachment.height,
+        byteSize: attachment.data.length,
+        fileName: attachmentFileName(attachment),
+    };
+}
+export async function loadAttachmentData(conversationId, attachment, path = statePath()) {
+    const filePath = attachmentFilePath(conversationId, attachment, path);
+    if (!filePath)
+        return null;
+    try {
+        return await readFile(filePath);
+    }
+    catch {
+        return null;
+    }
+}
 function conversationFilePath(id, path = statePath()) {
     if (!isValidConversationId(id))
         return null;
@@ -50,6 +95,39 @@ function normalizeRetention(value) {
     }
     return DEFAULT_RETENTION;
 }
+function parseAttachments(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    const parsed = [];
+    for (const item of raw) {
+        if (!item || typeof item !== "object")
+            continue;
+        const candidate = item;
+        if (typeof candidate.id !== "string" ||
+            !isValidAttachmentId(candidate.id) ||
+            typeof candidate.mediaType !== "string" ||
+            !candidate.mediaType ||
+            typeof candidate.width !== "number" ||
+            candidate.width <= 0 ||
+            typeof candidate.height !== "number" ||
+            candidate.height <= 0 ||
+            typeof candidate.byteSize !== "number" ||
+            candidate.byteSize < 0) {
+            continue;
+        }
+        parsed.push({
+            id: candidate.id,
+            mediaType: candidate.mediaType,
+            width: candidate.width,
+            height: candidate.height,
+            byteSize: candidate.byteSize,
+            fileName: typeof candidate.fileName === "string" && candidate.fileName
+                ? candidate.fileName
+                : attachmentFileName({ id: candidate.id, mediaType: candidate.mediaType }),
+        });
+    }
+    return parsed;
+}
 function parseMessages(raw) {
     if (!Array.isArray(raw))
         return [];
@@ -59,16 +137,23 @@ function parseMessages(raw) {
         typeof m.id === "string" &&
         (m.role === "user" || m.role === "assistant") &&
         typeof m.text === "string"))
-        .map((m) => ({
-        id: m.id,
-        role: m.role,
-        text: m.text,
-        ...(m.role === "assistant" && typeof m.reasoning === "string" && m.reasoning.length > 0
-            ? { reasoning: m.reasoning }
-            : {}),
-    }));
+        .map((m) => {
+        const attachments = m.role === "user" ? parseAttachments(m.attachments) : [];
+        return {
+            id: m.id,
+            role: m.role,
+            text: m.text,
+            ...(attachments.length > 0 ? { attachments } : {}),
+            ...(m.role === "assistant" && typeof m.reasoning === "string" && m.reasoning.length > 0
+                ? { reasoning: m.reasoning }
+                : {}),
+        };
+    });
 }
-export function conversationTitle(text) {
+export function imageFallbackLabel(count) {
+    return count === 1 ? "Image" : `${count} images`;
+}
+export function conversationTitle(text, attachmentCount = 0) {
     let title = text
         .replace(/https?:\/\/\S+/g, "")
         .replace(/[`#*_]/g, "")
@@ -78,8 +163,9 @@ export function conversationTitle(text) {
         .replace(/^(?:hey[,!]?\s+|please\s+)?(?:can|could|would) you (?:please )?(?:help me |tell me |explain to me )?/i, "")
         .replace(/^(?:(?:please|help me)\s+)+/i, "")
         .replace(/[.!?]+$/, "");
-    if (!title)
-        return "New chat";
+    if (!title) {
+        return attachmentCount > 0 ? imageFallbackLabel(attachmentCount) : "New chat";
+    }
     const words = title.split(" ");
     title = words.slice(0, 10).join(" ");
     if (title.length > 72)
@@ -90,18 +176,18 @@ export function conversationTitle(text) {
 }
 export function derivedTitle(messages) {
     const firstUser = messages.find((m) => m.role === "user");
-    return firstUser ? conversationTitle(firstUser.text) : "New chat";
+    return firstUser ? conversationTitle(firstUser.text, firstUser.attachments?.length ?? 0) : "New chat";
 }
 async function ensurePrivateDir(dir) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await chmod(dir, 0o700);
 }
-async function writePrivateJsonAtomic(filePath, data) {
+async function writePrivateBufferAtomic(filePath, data) {
     const dir = dirname(filePath);
     await ensurePrivateDir(dir);
     const temporary = join(dir, `.tmp-${process.pid}-${randomUUID()}`);
     try {
-        await writeFile(temporary, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+        await writeFile(temporary, data, { mode: 0o600 });
         await chmod(temporary, 0o600);
         await rename(temporary, filePath);
         await chmod(filePath, 0o600);
@@ -110,6 +196,9 @@ async function writePrivateJsonAtomic(filePath, data) {
         await unlink(temporary).catch(() => undefined);
         throw error;
     }
+}
+async function writePrivateJsonAtomic(filePath, data) {
+    await writePrivateBufferAtomic(filePath, Buffer.from(`${JSON.stringify(data, null, 2)}\n`, "utf8"));
 }
 async function readConversationFile(filePath) {
     try {

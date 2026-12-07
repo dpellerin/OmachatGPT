@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -38,6 +39,9 @@ Item {
   ]
   property var draftsByConversation: ({})
   property string blankDraft: ""
+  property var blankDraftAttachments: []
+  property var stagedAttachments: []
+  property bool fileDialogOpen: false
   property string pendingOpenAction: ""
   property string notice: "Starting OmachatGPT…"
   property string modelIndicator: ""
@@ -303,13 +307,18 @@ Item {
 
   function saveDraftForCurrentConversation() {
     var currentText = prompt ? String(prompt.text || "") : ""
+    var currentAttachments = Array.isArray(root.stagedAttachments) ? root.stagedAttachments.slice() : []
     if (root.activeConversationId !== "") {
       var next = Object.assign({}, root.draftsByConversation)
-      if (currentText === "") delete next[root.activeConversationId]
-      else next[root.activeConversationId] = currentText
+      if (currentText === "" && currentAttachments.length === 0) {
+        delete next[root.activeConversationId]
+      } else {
+        next[root.activeConversationId] = { text: currentText, attachments: currentAttachments }
+      }
       root.draftsByConversation = next
     } else {
       root.blankDraft = currentText
+      root.blankDraftAttachments = currentAttachments
     }
   }
 
@@ -317,9 +326,17 @@ Item {
     if (!prompt) return
     var id = String(conversationId || "")
     if (id !== "") {
-      prompt.text = String(root.draftsByConversation[id] || "")
+      var entry = root.draftsByConversation[id]
+      if (entry && typeof entry === "object") {
+        prompt.text = String(entry.text || "")
+        root.stagedAttachments = Array.isArray(entry.attachments) ? entry.attachments.slice() : []
+      } else {
+        prompt.text = String(entry || "")
+        root.stagedAttachments = []
+      }
     } else {
       prompt.text = String(root.blankDraft || "")
+      root.stagedAttachments = Array.isArray(root.blankDraftAttachments) ? root.blankDraftAttachments.slice() : []
     }
   }
 
@@ -331,7 +348,30 @@ Item {
       root.draftsByConversation = next
     } else {
       root.blankDraft = ""
+      root.blankDraftAttachments = []
     }
+  }
+
+  function openImagePicker() {
+    if (!root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending) return
+    if (root.stagedAttachments && root.stagedAttachments.length >= 5) {
+      root.notice = "Maximum 5 images per message."
+      return
+    }
+    root.fileDialogOpen = true
+    imageFileDialog.open()
+  }
+
+  function removeStagedAttachment(attachmentId) {
+    var id = String(attachmentId || "")
+    if (id === "") return
+    var next = []
+    var current = Array.isArray(root.stagedAttachments) ? root.stagedAttachments : []
+    for (var i = 0; i < current.length; i++) {
+      if (current[i] && String(current[i].id) !== id) next.push(current[i])
+    }
+    root.stagedAttachments = next
+    root.sendCommand({ type: "discardStagedImage", attachmentId: id })
   }
 
   function openHistory() {
@@ -432,6 +472,8 @@ Item {
     root.clearDraftForConversation(id)
     if (id === root.activeConversationId) {
       root.blankDraft = ""
+      root.blankDraftAttachments = []
+      root.stagedAttachments = []
       if (prompt) prompt.text = ""
     }
     root.sendCommand({ type: "deleteConversation", conversationId: id })
@@ -767,11 +809,17 @@ Item {
 
   function sendMessage() {
     var text = prompt.text.trim()
-    if (!text || !root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending) return
+    var staged = Array.isArray(root.stagedAttachments) ? root.stagedAttachments : []
+    if ((!text && staged.length === 0) || !root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending) return
+    var attachmentIds = []
+    for (var i = 0; i < staged.length; i++) {
+      if (staged[i] && staged[i].id) attachmentIds.push(String(staged[i].id))
+    }
     var userMessageId = "user-" + Date.now() + "-" + Math.floor(Math.random() * 100000)
     var executionId = "exec-" + Date.now() + "-" + Math.floor(Math.random() * 100000)
     root.clearDraftForConversation(root.activeConversationId)
     prompt.text = ""
+    root.stagedAttachments = []
     root.lastRequest = text
     root.lastUserMessageId = userMessageId
     root.activeExecutionId = executionId
@@ -781,11 +829,20 @@ Item {
     errorDetailsPopup.close()
     root.userScrolled = false
     root.nearBottom = true
-    conversation.append({ messageId: userMessageId, messageRole: "user", body: text, messageFinal: true })
+    var displayBody = text !== ""
+      ? text
+      : (attachmentIds.length === 1 ? "[Image attached]" : "[" + attachmentIds.length + " images attached]")
+    conversation.append({ messageId: userMessageId, messageRole: "user", body: displayBody, messageFinal: true })
     root.streamingId = ""
     root.thinking = true
     root.notice = "Thinking…"
-    root.sendCommand({ type: "send", text: text, itemId: userMessageId, executionId: executionId })
+    root.sendCommand({
+      type: "send",
+      text: text,
+      itemId: userMessageId,
+      executionId: executionId,
+      attachmentIds: attachmentIds
+    })
     root.scrollToEnd()
     Qt.callLater(function() { if (root.opened && root.thinking) card.forceActiveFocus() })
   }
@@ -811,6 +868,8 @@ Item {
       root.saveDraftForCurrentConversation()
     }
     root.blankDraft = ""
+    root.blankDraftAttachments = []
+    root.stagedAttachments = []
     if (prompt) prompt.text = ""
     root.settingsOpen = false
     root.historyOpen = false
@@ -881,10 +940,15 @@ Item {
     root.stickToBottomOnLayout = true
     for (var i = 0; i < messages.length; i++) {
       var message = messages[i] || {}
+      var bodyText = String(message.text || "")
+      var attCount = Array.isArray(message.attachments) ? message.attachments.length : 0
+      if (bodyText === "" && attCount > 0) {
+        bodyText = attCount === 1 ? "[Image attached]" : "[" + attCount + " images attached]"
+      }
       conversation.append({
         messageId: String(message.id || ("message-" + i)),
         messageRole: String(message.role || "assistant"),
-        body: String(message.text || ""),
+        body: bodyText,
         messageFinal: true
       })
     }
@@ -1090,6 +1154,8 @@ Item {
       root.activeConversationId = event.conversationId ? String(event.conversationId) : ""
       if (event.clearedActiveConversation) {
         root.blankDraft = ""
+        root.blankDraftAttachments = []
+        root.stagedAttachments = []
         if (prompt) prompt.text = ""
       }
       root.replaceMessages(event.messages || [])
@@ -1117,6 +1183,18 @@ Item {
       Qt.callLater(function() {
         root.focusActiveView()
       })
+    } else if (event.type === "imagesStaged") {
+      var incoming = Array.isArray(event.attachments) ? event.attachments : []
+      if (incoming.length > 0) {
+        var combined = Array.isArray(root.stagedAttachments) ? root.stagedAttachments.slice() : []
+        for (var s = 0; s < incoming.length && combined.length < 5; s++) {
+          combined.push(incoming[s])
+        }
+        root.stagedAttachments = combined
+      }
+      if (event.notice) {
+        root.notice = String(event.notice)
+      }
     } else if (event.type === "conversation") {
       root.activeConversationId = event.conversationId ? String(event.conversationId) : ""
     } else if (event.type === "history") {
@@ -1167,6 +1245,8 @@ Item {
       root.selectedHistoryIndex = 0
       root.draftsByConversation = ({})
       root.blankDraft = ""
+      root.blankDraftAttachments = []
+      root.stagedAttachments = []
       root.historySettingsStatus = "All saved conversations and attachments cleared."
     } else if (event.type === "modelsUpdated") {
       root.applyOpenRouterPayload(event, true)
@@ -1283,7 +1363,33 @@ Item {
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "omachatgpt"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: (root.opened && !root.fileDialogOpen) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+
+    FileDialog {
+      id: imageFileDialog
+      title: "Attach images"
+      fileMode: FileDialog.OpenFiles
+      nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.gif *.tif *.tiff *.heic *.heif *.bmp)"]
+      onAccepted: {
+        root.fileDialogOpen = false
+        var paths = []
+        for (var i = 0; i < selectedFiles.length; i++) {
+          paths.push(String(selectedFiles[i]))
+        }
+        if (paths.length > 0) {
+          root.sendCommand({
+            type: "stageImageFiles",
+            paths: paths,
+            existingCount: root.stagedAttachments ? root.stagedAttachments.length : 0
+          })
+        }
+        Qt.callLater(function() { root.focusActiveView() })
+      }
+      onRejected: {
+        root.fileDialogOpen = false
+        Qt.callLater(function() { root.focusActiveView() })
+      }
+    }
 
     Rectangle {
       anchors.fill: parent
@@ -2591,6 +2697,7 @@ Item {
             Style.space(120),
             parent.height - Style.space(142)
               - Math.max(0, composer.height - Style.spacing.controlHeight)
+              - (stagedStrip.visible ? stagedStrip.height + Style.space(6) : 0)
           )
 
           Flickable {
@@ -3225,87 +3332,192 @@ Item {
         }
 
         // ---------- Composer ----------
-        ScrollView {
-          id: composer
+        Column {
+          id: composerArea
           visible: !root.settingsOpen && !root.historyOpen
           width: parent.width
-          height: Math.min(
-            Style.space(120),
-            Math.max(
-              Style.spacing.controlHeight,
-              prompt.contentHeight + prompt.topPadding + prompt.bottomPadding
-            )
-          )
-          clip: true
-          ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-          ScrollBar.vertical.policy: height >= Style.space(120)
-            ? ScrollBar.AsNeeded
-            : ScrollBar.AlwaysOff
+          spacing: Style.space(6)
 
-          readonly property var composerBorderSpec: Border.controlSpec(
-            prompt.activeFocus ? "focus" : (hovered ? "hover-cursor" : "normal"),
-            root.foreground,
-            root.accent
-          )
+          Flickable {
+            id: stagedStrip
+            visible: root.stagedAttachments && root.stagedAttachments.length > 0
+            width: parent.width
+            height: visible ? Style.space(62) : 0
+            contentWidth: stagedRow.implicitWidth
+            contentHeight: height
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.HorizontalFlick
+            interactive: contentWidth > width
 
-          background: BorderSurface {
-            color: Style.controlFill(prompt.activeFocus, composer.hovered, root.foreground, root.accent)
-            borderSpec: composer.composerBorderSpec
-            radius: Style.cornerRadius
+            Row {
+              id: stagedRow
+              spacing: Style.space(8)
+              height: stagedStrip.height
+
+              Repeater {
+                model: root.stagedAttachments
+
+                delegate: Item {
+                  required property var modelData
+                  width: Style.space(58)
+                  height: Style.space(58)
+
+                  Rectangle {
+                    anchors.fill: parent
+                    anchors.topMargin: Style.space(4)
+                    anchors.rightMargin: Style.space(4)
+                    radius: Math.max(4, Style.cornerRadius)
+                    color: root.codeBackground
+                    border.width: 1
+                    border.color: Color.popups.border
+                    clip: true
+
+                    Image {
+                      anchors.fill: parent
+                      source: String(modelData.previewUrl || "")
+                      fillMode: Image.PreserveAspectCrop
+                      asynchronous: true
+                    }
+                  }
+
+                  Rectangle {
+                    width: Style.space(18)
+                    height: Style.space(18)
+                    radius: width / 2
+                    anchors.top: parent.top
+                    anchors.right: parent.right
+                    color: removeThumbMouse.containsMouse ? root.urgent : Color.popups.background
+                    border.width: 1
+                    border.color: Color.popups.border
+
+                    Text {
+                      anchors.centerIn: parent
+                      text: "×"
+                      color: removeThumbMouse.containsMouse ? Color.popups.background : root.foreground
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+
+                    MouseArea {
+                      id: removeThumbMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.removeStagedAttachment(modelData.id)
+                    }
+                  }
+                }
+              }
+            }
           }
 
-          TextArea {
-            id: prompt
-            width: composer.availableWidth
-            enabled: root.connected && root.openRouterConfigured && !root.thinking && !root.modelChangePending
-            placeholderText: !root.openRouterConfigured
-              ? "Add an OpenRouter API key in Settings to chat"
-              : (root.thinking ? "Press Esc to stop" : "Message OmachatGPT")
-            wrapMode: TextEdit.Wrap
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-            color: root.foreground
-            selectionColor: Style.selectionFillFor(root.foreground, root.accent)
-            selectedTextColor: root.foreground
-            placeholderTextColor: Qt.darker(root.foreground, 1.6)
-            leftPadding: Style.spacing.controlPaddingX + Border.left(composer.composerBorderSpec)
-            rightPadding: Style.spacing.controlPaddingX + Border.right(composer.composerBorderSpec)
-            topPadding: Style.spacing.inputPaddingY + Border.top(composer.composerBorderSpec)
-            bottomPadding: Style.spacing.inputPaddingY + Border.bottom(composer.composerBorderSpec)
-            background: null
+          Row {
+            width: parent.width
+            spacing: Style.space(6)
 
-            Keys.priority: Keys.BeforeItem
-            Keys.onPressed: function(event) {
-              if (event.key === Qt.Key_Escape) {
-                if (errorDetailsPopup.opened) errorDetailsPopup.close()
-                else if (modelPopup.opened) modelPopup.close()
-                else if (root.settingsOpen) root.closeSettings()
-                else if (root.historyOpen) root.closeHistory()
-                else if (root.thinking) root.interrupt()
-                else root.dismiss()
-                event.accepted = true
-              } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_W) {
-                root.dismiss()
-                event.accepted = true
-              } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
-                root.toggleHistory()
-                event.accepted = true
-              } else if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_N) {
-                root.newChat()
-                event.accepted = true
-              } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Comma) {
-                root.toggleSettings()
-                event.accepted = true
-              } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
-                         && !(event.modifiers & Qt.ShiftModifier)) {
-                root.sendMessage()
-                event.accepted = true
-              } else if (event.key === Qt.Key_PageUp) {
-                conversationView.scrollBy(-conversationView.height * 0.75)
-                event.accepted = true
-              } else if (event.key === Qt.Key_PageDown) {
-                conversationView.scrollBy(conversationView.height * 0.75)
-                event.accepted = true
+            PanelActionButton {
+              id: attachImageButton
+              anchors.bottom: parent.bottom
+              anchors.bottomMargin: Math.max(0, Math.round((Style.spacing.controlHeight - size) / 2))
+              size: Style.spacing.controlHeight
+              iconText: "󰁦"
+              tooltipText: root.stagedAttachments && root.stagedAttachments.length >= 5
+                ? "Maximum 5 images attached"
+                : "Attach images"
+              enabled: root.connected && root.openRouterConfigured && !root.thinking && !root.modelChangePending && (!root.stagedAttachments || root.stagedAttachments.length < 5)
+              opacity: enabled ? 1.0 : 0.45
+              foreground: root.foreground
+              hoverColor: root.accent
+              bordered: true
+              fontFamily: Style.font.family
+              fontSize: Style.font.body
+              onClicked: root.openImagePicker()
+            }
+
+            ScrollView {
+              id: composer
+              width: parent.width - attachImageButton.width - Style.space(6)
+              height: Math.min(
+                Style.space(120),
+                Math.max(
+                  Style.spacing.controlHeight,
+                  prompt.contentHeight + prompt.topPadding + prompt.bottomPadding
+                )
+              )
+              clip: true
+              ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+              ScrollBar.vertical.policy: height >= Style.space(120)
+                ? ScrollBar.AsNeeded
+                : ScrollBar.AlwaysOff
+
+              readonly property var composerBorderSpec: Border.controlSpec(
+                prompt.activeFocus ? "focus" : (hovered ? "hover-cursor" : "normal"),
+                root.foreground,
+                root.accent
+              )
+
+              background: BorderSurface {
+                color: Style.controlFill(prompt.activeFocus, composer.hovered, root.foreground, root.accent)
+                borderSpec: composer.composerBorderSpec
+                radius: Style.cornerRadius
+              }
+
+              TextArea {
+                id: prompt
+                width: composer.availableWidth
+                enabled: root.connected && root.openRouterConfigured && !root.thinking && !root.modelChangePending
+                placeholderText: !root.openRouterConfigured
+                  ? "Add an OpenRouter API key in Settings to chat"
+                  : (root.thinking ? "Press Esc to stop" : "Message OmachatGPT")
+                wrapMode: TextEdit.Wrap
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                color: root.foreground
+                selectionColor: Style.selectionFillFor(root.foreground, root.accent)
+                selectedTextColor: root.foreground
+                placeholderTextColor: Qt.darker(root.foreground, 1.6)
+                leftPadding: Style.spacing.controlPaddingX + Border.left(composer.composerBorderSpec)
+                rightPadding: Style.spacing.controlPaddingX + Border.right(composer.composerBorderSpec)
+                topPadding: Style.spacing.inputPaddingY + Border.top(composer.composerBorderSpec)
+                bottomPadding: Style.spacing.inputPaddingY + Border.bottom(composer.composerBorderSpec)
+                background: null
+
+                Keys.priority: Keys.BeforeItem
+                Keys.onPressed: function(event) {
+                  if (event.key === Qt.Key_Escape) {
+                    if (errorDetailsPopup.opened) errorDetailsPopup.close()
+                    else if (modelPopup.opened) modelPopup.close()
+                    else if (root.settingsOpen) root.closeSettings()
+                    else if (root.historyOpen) root.closeHistory()
+                    else if (root.thinking) root.interrupt()
+                    else root.dismiss()
+                    event.accepted = true
+                  } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_W) {
+                    root.dismiss()
+                    event.accepted = true
+                  } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
+                    root.toggleHistory()
+                    event.accepted = true
+                  } else if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_N) {
+                    root.newChat()
+                    event.accepted = true
+                  } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Comma) {
+                    root.toggleSettings()
+                    event.accepted = true
+                  } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                             && !(event.modifiers & Qt.ShiftModifier)) {
+                    root.sendMessage()
+                    event.accepted = true
+                  } else if (event.key === Qt.Key_PageUp) {
+                    conversationView.scrollBy(-conversationView.height * 0.75)
+                    event.accepted = true
+                  } else if (event.key === Qt.Key_PageDown) {
+                    conversationView.scrollBy(conversationView.height * 0.75)
+                    event.accepted = true
+                  }
+                }
               }
             }
           }

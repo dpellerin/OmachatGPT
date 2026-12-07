@@ -7,7 +7,7 @@ const panel = readFileSync(new URL("../Panel.qml", import.meta.url), "utf8");
 const barWidget = readFileSync(new URL("../BarWidget.qml", import.meta.url), "utf8");
 
 const composer = panel.slice(panel.indexOf("id: prompt"));
-const composerHandler = composer.match(/Keys\.priority: Keys\.BeforeItem\s+Keys\.onPressed: function\(event\) \{([\s\S]*?)\n            \}/)?.[1];
+const composerHandler = composer.match(/Keys\.priority: Keys\.BeforeItem\s+Keys\.onPressed: function\(event\) \{([\s\S]*?)\n                \}/)?.[1];
 assert.ok(composerHandler, "composer key handler exists");
 
 const Qt = {
@@ -436,4 +436,91 @@ test("Panel.qml supports highlightRangesHtml and jump-to-match scrollToMessageId
 
   assert.match(panel, /function scrollToMessageId\(messageId\)/);
   assert.match(panel, /pendingJumpMessageId/);
+});
+
+test("Panel FileDialog yields WlrKeyboardFocus.Exclusive while open and restores on accept/reject", () => {
+  assert.match(panel, /import QtQuick\.Dialogs/);
+  assert.match(
+    panel,
+    /WlrLayershell\.keyboardFocus:\s*\(root\.opened && !root\.fileDialogOpen\)\s*\?\s*WlrKeyboardFocus\.Exclusive\s*:\s*WlrKeyboardFocus\.None/,
+  );
+  assert.match(panel, /FileDialog\s*\{[\s\S]*?id:\s*imageFileDialog[\s\S]*?fileMode:\s*FileDialog\.OpenFiles/);
+});
+
+test("Panel Draft helpers preserve both text and stagedAttachments per conversation", () => {
+  const saveBody = panel.match(/function saveDraftForCurrentConversation\(\) \{([\s\S]*?)\n  \}/)?.[1];
+  const restoreBody = panel.match(/function restoreDraftForConversation\(conversationId\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(saveBody, "saveDraftForCurrentConversation exists");
+  assert.ok(restoreBody, "restoreDraftForConversation exists");
+
+  const imgA = {id: "att-a", previewUrl: "data:image/png;base64,AAA"};
+  const root: Record<string, unknown> = {
+    activeConversationId: "conv-1",
+    draftsByConversation: {},
+    blankDraft: "",
+    blankDraftAttachments: [],
+    stagedAttachments: [imgA],
+  };
+  const prompt = {text: "unsent note"};
+
+  runInNewContext(`(function() { ${saveBody!} })()`, {root, prompt});
+  // Switch to conv-2 (empty)
+  root.activeConversationId = "conv-2";
+  runInNewContext(`(function() { ${restoreBody!} })()`, {root, prompt, conversationId: "conv-2"});
+  assert.equal(prompt.text, "");
+  assert.deepEqual(Array.from(root.stagedAttachments as unknown[]), []);
+
+  // Switch back to conv-1 -> both text and staged attachment restored
+  root.activeConversationId = "conv-1";
+  runInNewContext(`(function() { ${restoreBody!} })()`, {root, prompt, conversationId: "conv-1"});
+  assert.equal(prompt.text, "unsent note");
+  assert.deepEqual(Array.from(root.stagedAttachments as unknown[]), [imgA]);
+});
+
+test("Panel sendMessage supports image-only messages and passes attachmentIds to bridge", () => {
+  const sendBody = panel.match(/function sendMessage\(\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(sendBody, "sendMessage exists");
+
+  const sentCommands: Array<Record<string, unknown>> = [];
+  const appended: Array<Record<string, unknown>> = [];
+  const root: Record<string, unknown> = {
+    connected: true,
+    openRouterConfigured: true,
+    thinking: false,
+    modelChangePending: false,
+    activeConversationId: "",
+    stagedAttachments: [
+      {id: "att-1", mediaType: "image/png", previewUrl: "data:image/png;base64,AAA"},
+    ],
+    lastRequest: "",
+    lastUserMessageId: "",
+    activeExecutionId: "",
+    lastTurnFailed: false,
+    errorDetails: null,
+    errorDetailsText: "",
+    userScrolled: false,
+    nearBottom: true,
+    streamingId: "",
+    notice: "",
+    opened: true,
+    clearDraftForConversation() {},
+    sendCommand(cmd: Record<string, unknown>) { sentCommands.push(cmd); },
+    scrollToEnd() {},
+  };
+
+  runInNewContext(`(function() { ${sendBody!} })()`, {
+    root,
+    prompt: {text: "   "},
+    conversation: {append(item: Record<string, unknown>) { appended.push(item); }},
+    errorDetailsPopup: {close() {}},
+    card: {forceActiveFocus() {}},
+    Qt: {callLater() {}},
+  });
+
+  assert.equal(sentCommands.length, 1);
+  assert.equal(sentCommands[0]?.type, "send");
+  assert.equal(sentCommands[0]?.text, "");
+  assert.deepEqual(Array.from(sentCommands[0]?.attachmentIds as string[]), ["att-1"]);
+  assert.deepEqual(Array.from(root.stagedAttachments as unknown[]), []);
+  assert.equal(appended.length, 1);
 });

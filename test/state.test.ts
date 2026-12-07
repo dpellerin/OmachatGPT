@@ -9,18 +9,23 @@ import {
 } from "../src/history.js";
 import {
   attachmentsDir,
+  attachmentFilePath,
   clearAllConversations,
   conversationTitle,
   conversationsDir,
   countExpiredConversations,
   deleteConversation,
   friendlyError,
+  isValidAttachmentId,
   isValidConversationId,
+  latestMessagePreview,
+  loadAttachmentData,
   loadConversation,
   loadConversations,
   loadState,
   pruneExpiredConversations,
   saveActiveConversation,
+  saveAttachment,
   saveBlankActiveState,
   STATE_VERSION,
 } from "../src/state.js";
@@ -344,4 +349,148 @@ test("clearAllConversations removes all saved conversations, stray JSON, and att
   assert.equal(afterState?.conversationId, null);
   assert.equal(afterState?.retention, "90d");
   assert.equal(afterState?.model, "deepseek/deepseek-v4.1-flash");
+});
+
+test("saveAttachment stores private 0600 files in 0700 dirs and blocks path traversal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omachatgpt-att-"));
+  const stateFile = join(root, "state.json");
+  const payload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02, 0x03]);
+
+  const saved = await saveAttachment(
+    {
+      id: "att-1",
+      mediaType: "image/png",
+      width: 640,
+      height: 480,
+      byteSize: payload.length,
+      fileName: "att-1.png",
+      data: payload,
+    },
+    "conv-1",
+    stateFile,
+  );
+
+  assert.deepEqual(saved, {
+    id: "att-1",
+    mediaType: "image/png",
+    width: 640,
+    height: 480,
+    byteSize: payload.length,
+    fileName: "att-1.png",
+  });
+
+  const filePath = attachmentFilePath("conv-1", saved, stateFile);
+  assert.equal(filePath, join(attachmentsDir(stateFile), "conv-1", "att-1.png"));
+  assert.equal((await stat(attachmentsDir(stateFile))).mode & 0o777, 0o700);
+  assert.equal((await stat(join(attachmentsDir(stateFile), "conv-1"))).mode & 0o777, 0o700);
+  assert.equal((await stat(filePath!)).mode & 0o777, 0o600);
+
+  const loaded = await loadAttachmentData("conv-1", saved, stateFile);
+  assert.deepEqual(loaded, payload);
+
+  for (const badId of ["", "../escape", "a/b", "a\\b", ".hidden", ".."]) {
+    assert.equal(isValidAttachmentId(badId), false);
+    assert.equal(attachmentFilePath("conv-1", {...saved, id: badId}, stateFile), null);
+    assert.equal(attachmentFilePath(badId, saved, stateFile), null);
+    await assert.rejects(
+      saveAttachment({...saved, id: badId, data: payload}, "conv-1", stateFile),
+      /invalid attachment/i,
+    );
+    await assert.rejects(
+      saveAttachment({...saved, data: payload}, badId, stateFile),
+      /invalid attachment/i,
+    );
+  }
+});
+
+test("conversation JSON persists lightweight attachment metadata and auto-titles image-only messages", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omachatgpt-att-meta-"));
+  const stateFile = join(root, "state.json");
+  const now = "2026-12-07T01:00:00.000Z";
+
+  assert.equal(conversationTitle("", 1), "Image");
+  assert.equal(conversationTitle("   ", 3), "3 images");
+  assert.equal(conversationTitle("Check this", 2), "Check this");
+
+  const meta = {
+    id: "img-1",
+    mediaType: "image/jpeg",
+    width: 800,
+    height: 600,
+    byteSize: 1234,
+    fileName: "img-1.jpg",
+  };
+  await saveActiveConversation(
+    {
+      id: "conv-img",
+      title: "",
+      createdAt: now,
+      updatedAt: now,
+      model: "deepseek/deepseek-v4.1-flash",
+      messages: [{id: "u1", role: "user", text: "", attachments: [meta]}],
+    },
+    stateFile,
+  );
+
+  const loaded = await loadConversation("conv-img", stateFile);
+  assert.equal(loaded?.title, "Image");
+  assert.deepEqual(loaded?.messages[0]?.attachments, [meta]);
+  assert.equal(latestMessagePreview(loaded!.messages), "Image");
+
+  const rawJson = await readFile(join(conversationsDir(stateFile), "conv-img.json"), "utf8");
+  assert.equal(rawJson.includes("base64"), false);
+});
+
+test("deleteConversation, pruneExpiredConversations, and clearAllConversations clean up attachment directories", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omachatgpt-att-cleanup-"));
+  const stateFile = join(root, "state.json");
+
+  const seed = async (id: string, updatedAt: string) => {
+    const meta = await saveAttachment(
+      {
+        id: `att-${id}`,
+        mediaType: "image/jpeg",
+        width: 100,
+        height: 100,
+        byteSize: 4,
+        fileName: `att-${id}.jpg`,
+        data: Buffer.from([1, 2, 3, 4]),
+      },
+      id,
+      stateFile,
+    );
+    await saveActiveConversation(
+      {
+        id,
+        title: `Chat ${id}`,
+        createdAt: updatedAt,
+        updatedAt,
+        model: "deepseek/deepseek-v4.1-flash",
+        messages: [{id: `u-${id}`, role: "user", text: "", attachments: [meta]}],
+      },
+      stateFile,
+    );
+  };
+
+  await seed("conv-delete", "2026-12-07T01:00:00.000Z");
+  await seed("conv-expired", "2026-10-01T01:00:00.000Z");
+  await seed("conv-fresh", "2026-12-06T01:00:00.000Z");
+
+  // 1. Delete single conversation
+  await deleteConversation("conv-delete", stateFile);
+  await assert.rejects(stat(join(attachmentsDir(stateFile), "conv-delete")), {code: "ENOENT"});
+  assert.ok(await stat(join(attachmentsDir(stateFile), "conv-expired")));
+
+  // 2. Prune expired (30d relative to 2026-12-07)
+  const pruned = await pruneExpiredConversations("30d", new Date("2026-12-07T12:00:00.000Z"), stateFile);
+  assert.deepEqual(pruned.removedIds, ["conv-expired"]);
+  await assert.rejects(stat(join(attachmentsDir(stateFile), "conv-expired")), {code: "ENOENT"});
+  assert.ok(await stat(join(attachmentsDir(stateFile), "conv-fresh")));
+
+  // 3. Clear all conversations
+  const cleared = await clearAllConversations(stateFile);
+  assert.deepEqual(cleared.removedIds, ["conv-fresh"]);
+  assert.equal(cleared.removedActive, true);
+  await assert.rejects(stat(join(attachmentsDir(stateFile), "conv-fresh")), {code: "ENOENT"});
+  assert.deepEqual(await loadConversations(stateFile), []);
 });
