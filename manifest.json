@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "dpellerin.omachatgpt",
   "name": "OmachatGPT",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "Dana Pellerin",
   "license": "MIT",
-  "description": "A focused conversational ChatGPT and OpenRouter panel with resumable history, live web search, and a status bar icon.",
+  "description": "A fast OpenRouter quick-chat panel with searchable local history, image attachments, live web search, and a status bar widget.",
   "kinds": [
     "panel",
     "bar-widget"
@@ -17,7 +17,7 @@
   },
   "barWidget": {
     "displayName": "OmachatGPT",
-    "description": "Pull-down menu for OmachatGPT (Open Chat, New Chat, Settings).",
+    "description": "Pull-down menu for OmachatGPT (Open Chat, New Chat, History, Settings, Help).",
     "category": "AI",
     "defaultSection": "right",
     "allowMultiple": false
