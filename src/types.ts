@@ -33,6 +33,11 @@ export interface SavedConversation {
   messages: ChatMessage[];
 }
 
+export interface HistoryMatchRange {
+  start: number;
+  end: number;
+}
+
 export interface HistoryEntry {
   id: string;
   title: string;
@@ -40,6 +45,9 @@ export interface HistoryEntry {
   preview: string;
   model: string;
   messageCount: number;
+  titleMatchRanges: HistoryMatchRange[];
+  previewMatchRanges: HistoryMatchRange[];
+  firstMatchingMessageId: string | null;
 }
 
 export interface ActiveStateRecord {

@@ -1,17 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {mkdtemp, readdir, readFile, stat, writeFile} from "node:fs/promises";
+import {mkdir, mkdtemp, readdir, readFile, stat, writeFile} from "node:fs/promises";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {
+  isConversationExpired,
+  isRetentionShorter,
+} from "../src/history.js";
+import {
+  attachmentsDir,
+  clearAllConversations,
   conversationTitle,
   conversationsDir,
+  countExpiredConversations,
   deleteConversation,
   friendlyError,
   isValidConversationId,
   loadConversation,
   loadConversations,
   loadState,
+  pruneExpiredConversations,
   saveActiveConversation,
   saveBlankActiveState,
   STATE_VERSION,
@@ -228,4 +236,112 @@ test("errors are translated into OpenRouter recovery actions", () => {
   assert.match(friendlyError(new Error("unauthorized")), /OpenRouter API key/i);
   assert.match(friendlyError(new Error("insufficient credit balance")), /out of credits/i);
   assert.match(friendlyError(new Error("rate limit exceeded")), /rate limit/i);
+});
+
+test("retention math checks shortening and expiry relative to last message activity", () => {
+  assert.equal(isRetentionShorter("7d", "30d"), true);
+  assert.equal(isRetentionShorter("30d", "forever"), true);
+  assert.equal(isRetentionShorter("forever", "7d"), false);
+  assert.equal(isRetentionShorter("30d", "30d"), false);
+  assert.equal(isRetentionShorter("90d", "30d"), false);
+
+  const now = new Date("2026-12-07T00:00:00.000Z");
+  // 8 days old -> expired for 7d, not for 30d or forever
+  assert.equal(isConversationExpired("2026-11-28T23:59:59.000Z", "7d", now), true);
+  assert.equal(isConversationExpired("2026-11-28T23:59:59.000Z", "30d", now), false);
+  assert.equal(isConversationExpired("2026-11-28T23:59:59.000Z", "forever", now), false);
+  // 6 days old -> not expired for 7d
+  assert.equal(isConversationExpired("2026-12-01T00:00:00.000Z", "7d", now), false);
+  // 400 days old -> expired for 1y, not for forever
+  assert.equal(isConversationExpired("2025-11-01T00:00:00.000Z", "1y", now), true);
+  assert.equal(isConversationExpired("2025-11-01T00:00:00.000Z", "forever", now), false);
+});
+
+test("countExpiredConversations and pruneExpiredConversations remove old conversations and attachments", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omachatgpt-prune-"));
+  const stateFile = join(root, "state.json");
+  const now = new Date("2026-12-07T00:00:00.000Z");
+
+  await saveActiveConversation(
+    {
+      id: "fresh-conv",
+      title: "Fresh",
+      createdAt: "2026-12-05T00:00:00.000Z",
+      updatedAt: "2026-12-05T00:00:00.000Z",
+      model: "deepseek/deepseek-v4.1-flash",
+      messages: [{id: "u1", role: "user", text: "Recent"}],
+    },
+    stateFile,
+    "30d",
+  );
+  await saveActiveConversation(
+    {
+      id: "old-active",
+      title: "Old active",
+      createdAt: "2026-11-20T00:00:00.000Z",
+      updatedAt: "2026-11-20T00:00:00.000Z",
+      model: "deepseek/deepseek-v4.1-flash",
+      messages: [{id: "u2", role: "user", text: "17 days old"}],
+    },
+    stateFile,
+    "30d",
+  );
+
+  // Create attachment directories for both conversations
+  await mkdir(join(attachmentsDir(stateFile), "fresh-conv"), {recursive: true});
+  await writeFile(join(attachmentsDir(stateFile), "fresh-conv", "a.png"), "png");
+  await mkdir(join(attachmentsDir(stateFile), "old-active"), {recursive: true});
+  await writeFile(join(attachmentsDir(stateFile), "old-active", "b.png"), "png");
+
+  assert.equal(await countExpiredConversations("forever", now, stateFile), 0);
+  assert.equal(await countExpiredConversations("30d", now, stateFile), 0);
+  assert.equal(await countExpiredConversations("7d", now, stateFile), 1);
+
+  const pruned = await pruneExpiredConversations("7d", now, stateFile);
+  assert.deepEqual(pruned.removedIds, ["old-active"]);
+  assert.equal(pruned.removedActive, true);
+
+  const remaining = await loadConversations(stateFile);
+  assert.deepEqual(remaining.map((c) => c.id), ["fresh-conv"]);
+  assert.deepEqual(await readdir(attachmentsDir(stateFile)), ["fresh-conv"]);
+
+  const afterState = await loadState(stateFile);
+  assert.equal(afterState?.conversationId, null);
+});
+
+test("clearAllConversations removes all saved conversations, stray JSON, and attachments", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omachatgpt-clear-all-"));
+  const stateFile = join(root, "state.json");
+
+  await saveActiveConversation(
+    {
+      id: "conv-1",
+      title: "One",
+      createdAt: "2026-12-06T00:00:00.000Z",
+      updatedAt: "2026-12-06T00:00:00.000Z",
+      model: "deepseek/deepseek-v4.1-flash",
+      messages: [{id: "u1", role: "user", text: "Hello"}],
+    },
+    stateFile,
+    "90d",
+  );
+  // Stray corrupt JSON in conversations/ and stray attachment folder
+  await writeFile(join(conversationsDir(stateFile), "corrupt.json"), "{not-valid-json");
+  await mkdir(join(attachmentsDir(stateFile), "conv-1"), {recursive: true});
+  await writeFile(join(attachmentsDir(stateFile), "conv-1", "img.jpg"), "jpg");
+  await mkdir(join(attachmentsDir(stateFile), "orphan-conv"), {recursive: true});
+  await writeFile(join(attachmentsDir(stateFile), "orphan-conv", "img.png"), "png");
+
+  const cleared = await clearAllConversations(stateFile);
+  assert.deepEqual(cleared.removedIds, ["conv-1"]);
+  assert.equal(cleared.removedActive, true);
+
+  assert.deepEqual(await loadConversations(stateFile), []);
+  assert.deepEqual(await readdir(conversationsDir(stateFile)), []);
+  assert.deepEqual(await readdir(attachmentsDir(stateFile)), []);
+
+  const afterState = await loadState(stateFile);
+  assert.equal(afterState?.conversationId, null);
+  assert.equal(afterState?.retention, "90d");
+  assert.equal(afterState?.model, "deepseek/deepseek-v4.1-flash");
 });

@@ -3,11 +3,12 @@ import { chmod, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { DEFAULT_OPENROUTER_MODELS } from "./openrouter.js";
+import { historyEntryFromConversation, isConversationExpired, latestMessagePreview, retentionDays, } from "./history.js";
+export { historyEntryFromConversation, latestMessagePreview };
 export const STATE_VERSION = 4;
 const LEGACY_STATE_VERSION = 3;
 export const DEFAULT_RETENTION = "30d";
 const VALID_RETENTIONS = new Set(["7d", "30d", "90d", "1y", "forever"]);
-const MAX_PREVIEW_LENGTH = 160;
 export function stateDir(env = process.env) {
     if (env.OMACHATGPT_STATE_DIR)
         return env.OMACHATGPT_STATE_DIR;
@@ -40,8 +41,11 @@ function conversationFilePath(id, path = statePath()) {
 function isOpenRouterModel(model) {
     return typeof model === "string" && model.includes("/");
 }
+export function isValidRetention(value) {
+    return typeof value === "string" && VALID_RETENTIONS.has(value);
+}
 function normalizeRetention(value) {
-    if (typeof value === "string" && VALID_RETENTIONS.has(value)) {
+    if (isValidRetention(value)) {
         return value;
     }
     return DEFAULT_RETENTION;
@@ -87,32 +91,6 @@ export function conversationTitle(text) {
 export function derivedTitle(messages) {
     const firstUser = messages.find((m) => m.role === "user");
     return firstUser ? conversationTitle(firstUser.text) : "New chat";
-}
-export function latestMessagePreview(messages) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-        const message = messages[i];
-        if (!message || (message.role !== "user" && message.role !== "assistant"))
-            continue;
-        const collapsed = message.text.replace(/\s+/g, " ").trim();
-        if (!collapsed)
-            continue;
-        if (collapsed.length <= MAX_PREVIEW_LENGTH)
-            return collapsed;
-        const sliced = collapsed.slice(0, MAX_PREVIEW_LENGTH - 1);
-        const trimmed = sliced.replace(/\s+\S*$/, "");
-        return `${trimmed || sliced}…`;
-    }
-    return "";
-}
-export function historyEntryFromConversation(conversation) {
-    return {
-        id: conversation.id,
-        title: conversation.title,
-        updatedAt: conversation.updatedAt,
-        preview: latestMessagePreview(conversation.messages),
-        model: conversation.model,
-        messageCount: conversation.messages.length,
-    };
 }
 async function ensurePrivateDir(dir) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -365,6 +343,95 @@ export async function deleteConversation(id, path = statePath()) {
         await saveBlankActiveState(active.model, path, active.retention);
     }
     return { removed, removedActive };
+}
+export async function countSavedConversations(path = statePath()) {
+    return (await loadConversations(path)).length;
+}
+export async function countExpiredConversations(retention, now = new Date(), path = statePath()) {
+    if (retentionDays(retention) === null)
+        return 0;
+    const conversations = await loadConversations(path);
+    return conversations.filter((c) => isConversationExpired(c.updatedAt, retention, now)).length;
+}
+export async function pruneExpiredConversations(retention, now = new Date(), path = statePath()) {
+    if (retentionDays(retention) === null) {
+        return { removedIds: [], removedActive: false };
+    }
+    const active = await readActiveStateRecord(path);
+    const conversations = await loadConversations(path);
+    const removedIds = [];
+    for (const conversation of conversations) {
+        if (!isConversationExpired(conversation.updatedAt, retention, now))
+            continue;
+        const filePath = conversationFilePath(conversation.id, path);
+        if (!filePath)
+            continue;
+        try {
+            await unlink(filePath);
+        }
+        catch (error) {
+            if (error.code !== "ENOENT")
+                throw error;
+        }
+        await rm(join(attachmentsDir(path), conversation.id), { recursive: true, force: true }).catch(() => undefined);
+        removedIds.push(conversation.id);
+    }
+    const removedSet = new Set(removedIds);
+    const removedActive = Boolean(active?.activeConversationId && removedSet.has(active.activeConversationId));
+    if (removedActive && active) {
+        await saveBlankActiveState(active.model, path, active.retention, now.toISOString());
+    }
+    return { removedIds, removedActive };
+}
+export async function clearAllConversations(path = statePath(), now = new Date()) {
+    const active = await readActiveStateRecord(path);
+    const conversations = await loadConversations(path);
+    const removedIds = [];
+    for (const conversation of conversations) {
+        const filePath = conversationFilePath(conversation.id, path);
+        if (!filePath)
+            continue;
+        try {
+            await unlink(filePath);
+        }
+        catch (error) {
+            if (error.code !== "ENOENT")
+                throw error;
+        }
+        await rm(join(attachmentsDir(path), conversation.id), { recursive: true, force: true }).catch(() => undefined);
+        removedIds.push(conversation.id);
+    }
+    // Remove any stray/corrupt .json files in conversations/
+    const convDir = conversationsDir(path);
+    try {
+        const entries = await readdir(convDir);
+        for (const name of entries) {
+            if (!name.endsWith(".json") || name.startsWith("."))
+                continue;
+            await unlink(join(convDir, name)).catch(() => undefined);
+        }
+    }
+    catch (error) {
+        if (error.code !== "ENOENT")
+            throw error;
+    }
+    // Remove all entries inside attachments/
+    const attDir = attachmentsDir(path);
+    try {
+        const entries = await readdir(attDir);
+        for (const name of entries) {
+            await rm(join(attDir, name), { recursive: true, force: true }).catch(() => undefined);
+        }
+    }
+    catch (error) {
+        if (error.code !== "ENOENT")
+            throw error;
+    }
+    const removedActive = Boolean(active?.activeConversationId);
+    if (removedActive && active) {
+        await saveBlankActiveState(active.model, path, active.retention, now.toISOString());
+    }
+    return { removedIds, removedActive };
 }
 export function friendlyError(error) {
     const message = error instanceof Error ? error.message : String(error);

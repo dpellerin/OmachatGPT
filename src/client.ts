@@ -1,18 +1,24 @@
 import {randomUUID} from "node:crypto";
 import {EventEmitter} from "node:events";
 import {
+  clearAllConversations,
   conversationTitle,
+  countExpiredConversations,
+  countSavedConversations,
   DEFAULT_RETENTION,
   deleteConversation as deleteStoredConversation,
   derivedTitle,
   historyEntryFromConversation,
+  isValidRetention,
   loadConversation as loadStoredConversation,
   loadConversations as loadStoredConversations,
   loadState,
+  pruneExpiredConversations,
   saveActiveConversation,
   saveBlankActiveState,
   setActiveConversation,
 } from "./state.js";
+import {isRetentionShorter, searchConversations} from "./history.js";
 import {
   DEFAULT_OPENROUTER_MODELS,
   loadOpenRouterConfig,
@@ -70,6 +76,30 @@ export interface DeleteConversationResult {
   readyState?: ReadyState;
 }
 
+export interface RetentionPreviewResult {
+  retention: HistoryRetention;
+  pruneCount: number;
+  isShorter: boolean;
+  totalCount: number;
+}
+
+export interface RetentionUpdateResult {
+  retention: HistoryRetention;
+  removedCount: number;
+  removedConversationIds: string[];
+  clearedActiveConversation: boolean;
+  history: HistoryEntry[];
+  readyState?: ReadyState;
+}
+
+export interface ClearHistoryResult {
+  removedCount: number;
+  removedConversationIds: string[];
+  clearedActiveConversation: boolean;
+  history: HistoryEntry[];
+  readyState: ReadyState;
+}
+
 export interface ChatClientOptions {
   statePath?: string;
   openRouterFetch?: typeof fetch;
@@ -77,6 +107,7 @@ export interface ChatClientOptions {
   shortcutConfigPath?: string;
   hyprBindingsPath?: string;
   reloadHyprland?: () => Promise<void>;
+  now?: () => Date;
 }
 
 export function defaultModel(models: Array<{model: string}>): string {
@@ -143,6 +174,14 @@ export class ChatClient extends EventEmitter {
     };
   }
 
+  private currentNow(): Date {
+    return this.options.now ? this.options.now() : new Date();
+  }
+
+  private fallbackModelSlug(): string {
+    return this.model || defaultModel(this.models) || DEFAULT_OPENROUTER_MODELS[0]?.model || "deepseek/deepseek-v4.1-flash";
+  }
+
   private resetActiveConversation(): void {
     this.conversationId = null;
     this.conversationTitleText = null;
@@ -159,6 +198,7 @@ export class ChatClient extends EventEmitter {
     const fallbackModel = defaultModel(this.models) || DEFAULT_OPENROUTER_MODELS[0]?.model || "deepseek/deepseek-v4.1-flash";
     const state = await loadState(this.options.statePath, fallbackModel);
     this.retention = state?.retention ?? DEFAULT_RETENTION;
+    const pruned = await pruneExpiredConversations(this.retention, this.currentNow(), this.options.statePath);
     this.model =
       this.models.length > 0
         ? state && this.models.some(({model}) => model === state.model)
@@ -166,7 +206,7 @@ export class ChatClient extends EventEmitter {
           : defaultModel(this.models)
         : "";
 
-    if (state && state.conversationId && state.messages.length > 0) {
+    if (!pruned.removedActive && state && state.conversationId && state.messages.length > 0) {
       this.conversationId = state.conversationId;
       this.conversationTitleText = state.title || derivedTitle(state.messages);
       this.conversationCreatedAt = state.createdAt || state.updatedAt;
@@ -283,6 +323,88 @@ export class ChatClient extends EventEmitter {
     if (this.busy) throw new Error("Wait for the current response or change to finish.");
     const conversations = await loadStoredConversations(this.options.statePath);
     return conversations.map(historyEntryFromConversation);
+  }
+
+  async searchHistory(query: string): Promise<HistoryEntry[]> {
+    if (this.busy) throw new Error("Wait for the current response or change to finish.");
+    const conversations = await loadStoredConversations(this.options.statePath);
+    return searchConversations(conversations, query);
+  }
+
+  async previewRetentionPrune(retention: HistoryRetention): Promise<RetentionPreviewResult> {
+    if (!isValidRetention(retention)) {
+      throw new Error("Invalid history retention policy.");
+    }
+    const now = this.currentNow();
+    const [pruneCount, totalCount] = await Promise.all([
+      countExpiredConversations(retention, now, this.options.statePath),
+      countSavedConversations(this.options.statePath),
+    ]);
+    return {
+      retention,
+      pruneCount,
+      isShorter: isRetentionShorter(retention, this.retention),
+      totalCount,
+    };
+  }
+
+  async setRetention(retention: HistoryRetention): Promise<RetentionUpdateResult> {
+    if (this.busy) throw new Error("Wait for the current response or change to finish.");
+    if (!isValidRetention(retention)) {
+      throw new Error("Invalid history retention policy.");
+    }
+    this.mutationPending = true;
+    try {
+      const now = this.currentNow();
+      this.retention = retention;
+      const pruned = await pruneExpiredConversations(this.retention, now, this.options.statePath);
+      const clearedActiveConversation =
+        pruned.removedActive || Boolean(this.conversationId && pruned.removedIds.includes(this.conversationId));
+      if (clearedActiveConversation) {
+        this.resetActiveConversation();
+        await saveBlankActiveState(this.fallbackModelSlug(), this.options.statePath, this.retention, now.toISOString());
+      } else {
+        const saved = this.currentSavedConversation();
+        if (saved) {
+          await setActiveConversation(saved, this.model || saved.model, this.options.statePath, this.retention);
+        } else {
+          await saveBlankActiveState(this.fallbackModelSlug(), this.options.statePath, this.retention, now.toISOString());
+        }
+      }
+      const conversations = await loadStoredConversations(this.options.statePath);
+      return {
+        retention: this.retention,
+        removedCount: pruned.removedIds.length,
+        removedConversationIds: pruned.removedIds,
+        clearedActiveConversation,
+        history: conversations.map(historyEntryFromConversation),
+        ...(clearedActiveConversation ? {readyState: this.readyState(false)} : {}),
+      };
+    } finally {
+      this.mutationPending = false;
+    }
+  }
+
+  async clearHistory(): Promise<ClearHistoryResult> {
+    if (this.busy) throw new Error("Wait for the current response or change to finish.");
+    this.mutationPending = true;
+    try {
+      const now = this.currentNow();
+      const cleared = await clearAllConversations(this.options.statePath, now);
+      const clearedActiveConversation =
+        cleared.removedActive || this.conversationId !== null || this.messages.length > 0;
+      this.resetActiveConversation();
+      await saveBlankActiveState(this.fallbackModelSlug(), this.options.statePath, this.retention, now.toISOString());
+      return {
+        removedCount: cleared.removedIds.length,
+        removedConversationIds: cleared.removedIds,
+        clearedActiveConversation,
+        history: [],
+        readyState: this.readyState(false),
+      };
+    } finally {
+      this.mutationPending = false;
+    }
   }
 
   async openConversation(id: string): Promise<ReadyState> {
