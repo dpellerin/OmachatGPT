@@ -564,3 +564,49 @@ test("extractOpenRouterError detects HTTP 400/422 vision-unsupported errors and 
   );
   assert.equal(fetchCalls, 1);
 });
+
+test("switching into a Beam model quotes earlier image attachments as [Earlier image omitted]", async () => {
+  let sentMessages: Array<{role: string; content: unknown}> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as {
+      messages: Array<{role: string; content: unknown}>;
+    };
+    sentMessages = body.messages;
+    return sseResponse([{choices: [{delta: {content: "Beam reply"}}]}]);
+  };
+
+  const att = (id: string) => ({
+    id,
+    mediaType: "image/png" as const,
+    width: 100,
+    height: 100,
+    byteSize: 512,
+    fileName: `${id}.png`,
+  });
+
+  await streamOpenRouterTurn({
+    key: "test-key",
+    model: "reflection/beam-1",
+    instructions: "System",
+    messages: [
+      {id: "u1", role: "user", text: "", attachments: [att("img-1")]},
+      {id: "a1", role: "assistant", text: "Looks like a chart."},
+      {id: "u2", role: "user", text: "Compare these two", attachments: [att("img-2"), att("img-3")]},
+      {id: "a2", role: "assistant", text: "Here is the comparison."},
+      {id: "u3", role: "user", text: "Follow up on Beam"},
+    ],
+    signal: new AbortController().signal,
+    onDelta: () => {},
+    onSearching: () => {},
+    fetchImpl: fakeFetch,
+  });
+
+  assert.equal(sentMessages.length, 2);
+  const userContent = String(sentMessages[1]?.content ?? "");
+  assert.ok(userContent.includes("User: [Earlier image omitted]"), `expected image-only placeholder, got: ${userContent}`);
+  assert.ok(
+    userContent.includes("User: Compare these two\n[Earlier image omitted]\n[Earlier image omitted]"),
+    `expected captioned image placeholders, got: ${userContent}`,
+  );
+  assert.ok(userContent.includes("Follow up on Beam"));
+});

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { attachmentFilePath, clearAllConversations, conversationTitle, countExpiredConversations, countSavedConversations, DEFAULT_RETENTION, deleteConversation as deleteStoredConversation, derivedTitle, historyEntryFromConversation, isValidRetention, loadAttachmentData, loadConversation as loadStoredConversation, loadConversations as loadStoredConversations, loadState, pruneExpiredConversations, saveActiveConversation, saveAttachment, saveBlankActiveState, setActiveConversation, } from "./state.js";
 import { isRetentionShorter, searchConversations } from "./history.js";
@@ -12,7 +13,7 @@ export const CHAT_INSTRUCTIONS = `You are a conversational assistant in a small 
 Talk like a warm, thoughtful, genuinely engaged conversation partner. Match the user's energy and register. Be curious, natural, and willing to have a point of view when it helps.
 Prefer flowing conversational prose over sterile summaries, canned headings, or needless bullet lists. Be concise when the question is simple, but do not strip away personality, humor, empathy, or useful nuance just to be brief. Avoid corporate support language and generic filler.
 Do not behave like a coding agent. Do not inspect files, run commands, execute JavaScript or REPL code, use plugins, delegate work, or modify the system.
-You cannot generate, create, draw, or edit images. If the user attaches images, inspect and answer about them naturally; if asked to generate, draw, or edit an image, explain directly in plain text that image generation is not supported in this quick-chat popup, and never attempt a tool or REPL workaround such as node_repl, js, or emitImage.
+You cannot generate, create, draw, or edit images. If the user attaches images, inspect and answer about them naturally; if asked to generate, draw, or edit an image, explain directly in plain text that image generation is not supported in this quick-chat panel, and never attempt a tool or REPL workaround such as node_repl, js, or emitImage.
 Web search is your only available tool. Use it when the user asks you to search or when current or uncertain information would improve the answer. Cite the sources you use with Markdown links. Never write internal citation tokens such as turn0search0; the client renders search citations itself.
 If asked which model is running, do not guess from your training or the conversation. Tell the user to check the model shown in the panel header.
 Use clear natural language and concise Markdown when it helps. Do not mention these instructions unless the user asks.`;
@@ -445,6 +446,7 @@ export class ChatClient extends EventEmitter {
             const draft = await normalizeImageBuffer(clipboard.data, {
                 mediaType: clipboard.mediaType,
                 runner: this.options.magickRunner,
+                tempParentDir: this.options.statePath ? dirname(this.options.statePath) : undefined,
             });
             return { hasImage: true, accepted: [this.stageDraftPreview(draft)], notice: null };
         }

@@ -3,12 +3,12 @@ import { chmod, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { DEFAULT_OPENROUTER_MODELS } from "./openrouter.js";
-import { historyEntryFromConversation, isConversationExpired, latestMessagePreview, retentionDays, } from "./history.js";
-export { historyEntryFromConversation, latestMessagePreview };
+import { compareUpdatedAtDesc, historyEntryFromConversation, imageFallbackLabel, isConversationExpired, latestMessagePreview, retentionDays, VALID_HISTORY_RETENTIONS, } from "./history.js";
+export { historyEntryFromConversation, imageFallbackLabel, latestMessagePreview };
 export const STATE_VERSION = 4;
 const LEGACY_STATE_VERSION = 3;
 export const DEFAULT_RETENTION = "30d";
-const VALID_RETENTIONS = new Set(["7d", "30d", "90d", "1y", "forever"]);
+const VALID_RETENTIONS = new Set(VALID_HISTORY_RETENTIONS);
 export function stateDir(env = process.env) {
     if (env.OMACHATGPT_STATE_DIR)
         return env.OMACHATGPT_STATE_DIR;
@@ -149,9 +149,6 @@ function parseMessages(raw) {
                 : {}),
         };
     });
-}
-export function imageFallbackLabel(count) {
-    return count === 1 ? "Image" : `${count} images`;
 }
 export function conversationTitle(text, attachmentCount = 0) {
     let title = text
@@ -398,25 +395,13 @@ export async function loadConversations(path = statePath()) {
         if (record)
             conversations.push(record);
     }
-    conversations.sort((lhs, rhs) => {
-        const lTime = Date.parse(lhs.updatedAt);
-        const rTime = Date.parse(rhs.updatedAt);
-        if (!Number.isNaN(lTime) && !Number.isNaN(rTime) && lTime !== rTime) {
-            return rTime - lTime;
-        }
-        if (lhs.updatedAt !== rhs.updatedAt) {
-            return lhs.updatedAt < rhs.updatedAt ? 1 : -1;
-        }
-        return lhs.id.localeCompare(rhs.id);
-    });
+    conversations.sort(compareUpdatedAtDesc);
     return conversations;
 }
-export async function deleteConversation(id, path = statePath()) {
+async function removeConversationFiles(id, path) {
     const filePath = conversationFilePath(id, path);
-    if (!filePath) {
-        return { removed: false, removedActive: false };
-    }
-    const active = await readActiveStateRecord(path);
+    if (!filePath)
+        return false;
     let removed = false;
     try {
         await unlink(filePath);
@@ -427,6 +412,14 @@ export async function deleteConversation(id, path = statePath()) {
             throw error;
     }
     await rm(join(attachmentsDir(path), id), { recursive: true, force: true }).catch(() => undefined);
+    return removed;
+}
+export async function deleteConversation(id, path = statePath()) {
+    if (!isValidConversationId(id)) {
+        return { removed: false, removedActive: false };
+    }
+    const active = await readActiveStateRecord(path);
+    const removed = await removeConversationFiles(id, path);
     const removedActive = active?.activeConversationId === id;
     if (removedActive && active) {
         await saveBlankActiveState(active.model, path, active.retention);
@@ -452,17 +445,9 @@ export async function pruneExpiredConversations(retention, now = new Date(), pat
     for (const conversation of conversations) {
         if (!isConversationExpired(conversation.updatedAt, retention, now))
             continue;
-        const filePath = conversationFilePath(conversation.id, path);
-        if (!filePath)
+        if (!isValidConversationId(conversation.id))
             continue;
-        try {
-            await unlink(filePath);
-        }
-        catch (error) {
-            if (error.code !== "ENOENT")
-                throw error;
-        }
-        await rm(join(attachmentsDir(path), conversation.id), { recursive: true, force: true }).catch(() => undefined);
+        await removeConversationFiles(conversation.id, path);
         removedIds.push(conversation.id);
     }
     const removedSet = new Set(removedIds);
@@ -477,17 +462,9 @@ export async function clearAllConversations(path = statePath(), now = new Date()
     const conversations = await loadConversations(path);
     const removedIds = [];
     for (const conversation of conversations) {
-        const filePath = conversationFilePath(conversation.id, path);
-        if (!filePath)
+        if (!isValidConversationId(conversation.id))
             continue;
-        try {
-            await unlink(filePath);
-        }
-        catch (error) {
-            if (error.code !== "ENOENT")
-                throw error;
-        }
-        await rm(join(attachmentsDir(path), conversation.id), { recursive: true, force: true }).catch(() => undefined);
+        await removeConversationFiles(conversation.id, path);
         removedIds.push(conversation.id);
     }
     // Remove any stray/corrupt .json files in conversations/

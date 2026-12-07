@@ -3,6 +3,7 @@ import {randomUUID} from "node:crypto";
 import {createInterface} from "node:readline";
 import {performance} from "node:perf_hooks";
 import {ChatClient, type ReadyState} from "./client.js";
+import {resolveLocalFilePath} from "./images.js";
 import {OpenRouterError} from "./openrouter.js";
 import {friendlyError} from "./state.js";
 import type {ErrorDetails, HistoryRetention} from "./types.js";
@@ -202,9 +203,8 @@ async function handle(command: BridgeCommand): Promise<void> {
   if (command.type === "stageImageFiles") {
     const rawPaths = Array.isArray(command.paths)
       ? command.paths
-          .map((p) => String(p || "").trim())
+          .map((p) => resolveLocalFilePath(String(p || "")))
           .filter(Boolean)
-          .map((p) => (p.startsWith("file://") ? decodeURIComponent(p.replace(/^file:\/\//, "")) : p))
       : [];
     const existingCount = typeof command.existingCount === "number" ? command.existingCount : 0;
     const result = await client.stageImageFiles(rawPaths, existingCount);

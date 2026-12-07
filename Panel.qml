@@ -145,8 +145,10 @@ Item {
       modelPopup.close()
       if (root.connected && !root.thinking && !root.modelChangePending) {
         root.openHistory()
-      } else {
+      } else if (!root.connected) {
         root.pendingOpenAction = "history"
+      } else {
+        root.notice = "Wait for the current response to finish."
       }
     } else if (action === "chat") {
       root.settingsOpen = false
@@ -162,8 +164,10 @@ Item {
       errorDetailsPopup.close()
       if (root.connected && !root.thinking && !root.modelChangePending) {
         root.newChat()
-      } else {
+      } else if (!root.connected) {
         root.pendingOpenAction = "newChat"
+      } else {
+        root.notice = "Wait for the current response to finish."
       }
     }
 
@@ -1403,7 +1407,9 @@ Item {
       root.streamingId = ""
       root.thinking = Boolean(event.busy)
       if (!root.thinking) root.activeExecutionId = ""
-      root.lastTurnFailed = true
+      if (event.type === "error" && Boolean(event.executionId)) {
+        root.lastTurnFailed = true
+      }
       root.errorDetails = event.errorDetails || null
       root.errorDetailsText = (event.errorDetails && event.errorDetails.summary)
         ? String(event.errorDetails.summary)
@@ -1762,7 +1768,7 @@ Item {
               visible: !root.settingsOpen
               size: Style.space(28)
               iconText: root.historyOpen ? "󰅖" : "󰋚"
-              tooltipText: root.historyOpen ? "Back to chat (Esc)" : "History (Ctrl+K)"
+              tooltipText: root.historyOpen ? "Back to conversation (Esc)" : "History (Ctrl+K)"
               enabled: root.connected && !root.thinking && !root.modelChangePending
               opacity: enabled ? 1.0 : 0.45
               foreground: root.historyOpen ? root.accent : root.foreground
@@ -1778,7 +1784,7 @@ Item {
               visible: root.settingsOpen
               size: Style.space(28)
               iconText: "󰅖"
-              tooltipText: "Back to chat (Esc)"
+              tooltipText: "Back to conversation (Esc)"
               foreground: root.accent
               hoverColor: root.accent
               bordered: true

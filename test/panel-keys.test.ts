@@ -196,6 +196,7 @@ test("handleBackendLine resumes warm shutdown timer when a background turn settl
 
   const hiddenError = runEvent(false, {
     type: "error",
+    executionId: "exec-1",
     message: "OpenRouter rate limit reached.",
     busy: false,
     errorDetails: {status: 429, provider: "DeepInfra", summary: "OpenRouter rate limit reached.\nHTTP status: 429"},
@@ -656,4 +657,115 @@ test("Panel.qml includes DropArea overlay, 88x88 Transcript thumbnails with plac
   assert.match(panel, /Style\.space\(88\)/);
   assert.match(panel, /Image unavailable/);
   assert.match(panel, /id:\s*imageLightboxOverlay/);
+});
+
+test("open() only queues pendingOpenAction when disconnected; during active turn or model change it shows a notice and leaves active conversation open", () => {
+  const openBody = panel.match(/function open\(payloadJson\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(openBody, "open() function exists");
+
+  const runOpen = (
+    payload: Record<string, unknown>,
+    opts: {connected: boolean; thinking?: boolean; modelChangePending?: boolean},
+  ) => {
+    const actions: string[] = [];
+    const root: Record<string, unknown> = {
+      opened: false,
+      warmReopens: 0,
+      connected: opts.connected,
+      thinking: Boolean(opts.thinking),
+      modelChangePending: Boolean(opts.modelChangePending),
+      settingsOpen: false,
+      historyOpen: false,
+      pendingDeleteEntry: null,
+      pendingOpenAction: "",
+      notice: "",
+      startBackend() { actions.push("startBackend"); },
+      openSettings() { actions.push("openSettings"); },
+      openHistory() { actions.push("openHistory"); },
+      newChat() { actions.push("newChat"); },
+      focusActiveView() { actions.push("focusActiveView"); },
+    };
+    runInNewContext(`(function(payloadJson) {${openBody!}})(payloadJson)`, {
+      payloadJson: JSON.stringify(payload),
+      root,
+      backend: {running: opts.connected},
+      warmShutdownTimer: {stop() {}},
+      modelPopup: {close() {}},
+      errorDetailsPopup: {close() {}},
+      conversationView: {restoreScrollAfterOpen() {}},
+      Qt: {callLater() {}},
+    });
+    return {root, actions};
+  };
+
+  // Disconnected -> queue pendingOpenAction
+  const disconnectedHistory = runOpen({action: "history"}, {connected: false});
+  assert.equal(disconnectedHistory.root.pendingOpenAction, "history");
+  assert.equal(disconnectedHistory.root.notice, "");
+
+  const disconnectedNewChat = runOpen({action: "newChat"}, {connected: false});
+  assert.equal(disconnectedNewChat.root.pendingOpenAction, "newChat");
+  assert.equal(disconnectedNewChat.root.notice, "");
+
+  // Connected + thinking -> do NOT queue pendingOpenAction, show notice, do not open history or start new chat
+  const busyHistory = runOpen({action: "history"}, {connected: true, thinking: true});
+  assert.equal(busyHistory.root.pendingOpenAction, "");
+  assert.equal(busyHistory.actions.includes("openHistory"), false);
+  assert.match(String(busyHistory.root.notice), /wait|finish/i);
+
+  const busyNewChat = runOpen({action: "newChat"}, {connected: true, thinking: true});
+  assert.equal(busyNewChat.root.pendingOpenAction, "");
+  assert.equal(busyNewChat.actions.includes("newChat"), false);
+  assert.match(String(busyNewChat.root.notice), /wait|finish/i);
+
+  // Connected + modelChangePending -> do NOT queue pendingOpenAction, show notice
+  const modelPendingHistory = runOpen({action: "history"}, {connected: true, modelChangePending: true});
+  assert.equal(modelPendingHistory.root.pendingOpenAction, "");
+  assert.equal(modelPendingHistory.actions.includes("openHistory"), false);
+  assert.match(String(modelPendingHistory.root.notice), /wait|finish/i);
+});
+
+test("handleBackendLine only sets lastTurnFailed on turn errors (with executionId), not non-turn command errors", () => {
+  const handleBody = panel.match(/function handleBackendLine\(line\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(handleBody, "handleBackendLine() exists");
+
+  const runErrorEvent = (event: Record<string, unknown>, initialLastTurnFailed = false) => {
+    const root: Record<string, unknown> = {
+      connected: true,
+      opened: true,
+      thinking: false,
+      modelChangePending: false,
+      selectedModel: "",
+      streamingId: "",
+      activeExecutionId: "exec-1",
+      lastTurnFailed: initialLastTurnFailed,
+      errorDetails: null,
+      errorDetailsText: "",
+      notice: "",
+      applyOpenRouterPayload() {},
+      updateModelSelection() {},
+    };
+    runInNewContext(`(function(line) {${handleBody!}})(line)`, {
+      line: JSON.stringify(event),
+      root,
+      backend: {running: true},
+      warmShutdownTimer: {restart() {}},
+    });
+    return root;
+  };
+
+  // Non-turn command error (no executionId) must NOT set lastTurnFailed
+  const nonTurn = runErrorEvent({type: "error", message: "Could not open conversation."});
+  assert.equal(nonTurn.lastTurnFailed, false);
+  assert.equal(nonTurn.notice, "Could not open conversation.");
+
+  // Fatal error without executionId must NOT set lastTurnFailed
+  const fatal = runErrorEvent({type: "fatal", message: "Bridge crashed."});
+  assert.equal(fatal.lastTurnFailed, false);
+  assert.equal(fatal.connected, false);
+
+  // Turn error (with executionId) MUST set lastTurnFailed = true
+  const turnError = runErrorEvent({type: "error", message: "OpenRouter timed out.", executionId: "exec-1"});
+  assert.equal(turnError.lastTurnFailed, true);
+  assert.equal(turnError.notice, "OpenRouter timed out.");
 });

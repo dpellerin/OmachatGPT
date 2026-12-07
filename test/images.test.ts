@@ -15,6 +15,7 @@ import {
   normalizeImageBuffer,
   normalizeImageFile,
   readClipboardImages,
+  resolveLocalFilePath,
   writeImageToClipboard,
   type ClipboardRunner,
   type MagickRunner,
@@ -407,10 +408,12 @@ test("normalizeImageBuffer normalizes raw clipboard image bytes via magickRunner
     return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
   };
 
+  const tempParentDir = await mkdtemp(join(tmpdir(), "omachatgpt-clip-test-"));
   const result = await normalizeImageBuffer(Buffer.from("raw-png-bytes"), {
     mediaType: "image/png",
     runner,
     id: "clip-1",
+    tempParentDir,
   });
   assert.equal(result.id, "clip-1");
   assert.equal(result.mediaType, "image/png");
@@ -418,4 +421,59 @@ test("normalizeImageBuffer normalizes raw clipboard image bytes via magickRunner
   assert.equal(result.height, 480);
   assert.equal(result.fileName, "clip-1.png");
   assert.equal(calls.length, 2);
+});
+
+test("resolveLocalFilePath decodes file:// and file://localhost/ URIs and does not throw on malformed URIs", async () => {
+  assert.equal(resolveLocalFilePath("/tmp/plain 100%.png"), "/tmp/plain 100%.png");
+  assert.equal(resolveLocalFilePath("file:///tmp/my%20photo.png"), "/tmp/my photo.png");
+  assert.equal(resolveLocalFilePath("file://localhost/tmp/my%20photo.png"), "/tmp/my photo.png");
+  // Malformed percent-encoding or remote host must not throw URIError / TypeError
+  assert.doesNotThrow(() => resolveLocalFilePath("file:///tmp/%E0%A4%A.png"));
+  assert.doesNotThrow(() => resolveLocalFilePath("file://remote-host/share/pic.png"));
+
+  // A batch containing a malformed file:// URI still stages valid files cleanly
+  const dir = await mkdtemp(join(tmpdir(), "omachatgpt-uri-batch-"));
+  const goodPath = join(dir, "my photo.png");
+  await writeFile(goodPath, Buffer.from("fake-png"));
+  const runner: MagickRunner = async (args) => {
+    if (args[0] === "identify") return Buffer.from("320 240 False\n");
+    return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  };
+  const batch = await normalizeImageBatch(
+    [
+      "file:///tmp/%E0%A4%A.png",
+      `file://localhost${goodPath.replace(/ /g, "%20")}`,
+    ],
+    0,
+    {runner},
+  );
+  assert.equal(batch.accepted.length, 1);
+  assert.equal(batch.skippedCorrupt + batch.skippedUnsupported, 1);
+  assert.ok(batch.notice);
+});
+
+test("normalizeImageBuffer creates a 0700 temp directory under tempParentDir (defaulting to stateDir) and cleans it up", async () => {
+  const parentDir = await mkdtemp(join(tmpdir(), "omachatgpt-state-clip-"));
+  const seenPaths: string[] = [];
+  const runner: MagickRunner = async (args) => {
+    seenPaths.push(...args);
+    if (args[0] === "identify") return Buffer.from("120 80 False\n");
+    return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  };
+
+  await normalizeImageBuffer(Buffer.from("raw-png"), {
+    mediaType: "image/png",
+    runner,
+    id: "clip-state-1",
+    tempParentDir: parentDir,
+  });
+
+  const inputArg = seenPaths.find((arg) => arg.includes("clipboard.png"));
+  assert.ok(inputArg, "expected magick to receive temp clipboard.png path");
+  assert.ok(
+    inputArg.startsWith(parentDir + "/"),
+    `expected temp file under ${parentDir}, got ${inputArg}`,
+  );
+  const {readdir} = await import("node:fs/promises");
+  assert.deepEqual(await readdir(parentDir), [], "temp dir must be cleaned up after normalization");
 });

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { performance } from "node:perf_hooks";
 import { ChatClient } from "./client.js";
+import { resolveLocalFilePath } from "./images.js";
 import { OpenRouterError } from "./openrouter.js";
 import { friendlyError } from "./state.js";
 function emit(event) {
@@ -179,9 +180,8 @@ async function handle(command) {
     if (command.type === "stageImageFiles") {
         const rawPaths = Array.isArray(command.paths)
             ? command.paths
-                .map((p) => String(p || "").trim())
+                .map((p) => resolveLocalFilePath(String(p || "")))
                 .filter(Boolean)
-                .map((p) => (p.startsWith("file://") ? decodeURIComponent(p.replace(/^file:\/\//, "")) : p))
             : [];
         const existingCount = typeof command.existingCount === "number" ? command.existingCount : 0;
         const result = await client.stageImageFiles(rawPaths, existingCount);

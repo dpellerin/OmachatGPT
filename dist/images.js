@@ -1,9 +1,9 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stateDir } from "./state.js";
 export const ImageAttachmentLimits = {
     maxAttachmentsPerMessage: 5,
     maxLongestEdge: 1536,
@@ -64,9 +64,9 @@ const MIME_TO_EXTENSION = {
     "image/bmp": "bmp",
     "image/tiff": "tiff",
 };
-export function defaultMagickRunner(args) {
+function execFileBuffer(command, args) {
     return new Promise((resolve, reject) => {
-        execFile("magick", args, { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => {
+        execFile(command, args, { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => {
             if (error) {
                 reject(error);
                 return;
@@ -74,6 +74,9 @@ export function defaultMagickRunner(args) {
             resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout));
         });
     });
+}
+export function defaultMagickRunner(args) {
+    return execFileBuffer("magick", args);
 }
 function isEnoent(error) {
     return Boolean(error &&
@@ -266,6 +269,19 @@ export function formatBatchSkipNotice(counts) {
         return null;
     return `Skipped ${parts.join(", ")}.`;
 }
+export function resolveLocalFilePath(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed)
+        return "";
+    if (!trimmed.startsWith("file://"))
+        return trimmed;
+    try {
+        return fileURLToPath(trimmed);
+    }
+    catch {
+        return trimmed;
+    }
+}
 export async function normalizeImageBatch(filePaths, existingCount = 0, options = {}) {
     const maxAttachments = options.maxAttachments ?? ImageAttachmentLimits.maxAttachmentsPerMessage;
     let remaining = Math.max(0, maxAttachments - existingCount);
@@ -274,7 +290,8 @@ export async function normalizeImageBatch(filePaths, existingCount = 0, options 
     let skippedCorrupt = 0;
     let skippedOversized = 0;
     let skippedOverLimit = 0;
-    for (const filePath of filePaths) {
+    for (const rawPath of filePaths) {
+        const filePath = resolveLocalFilePath(rawPath);
         if (remaining <= 0) {
             if (!isSupportedImageFile(filePath)) {
                 skippedUnsupported += 1;
@@ -353,15 +370,7 @@ export function defaultClipboardRunner(command, args, stdin) {
             }
         });
     }
-    return new Promise((resolve, reject) => {
-        execFile("wl-paste", args, { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => {
-            if (error) {
-                reject(error);
-                return;
-            }
-            resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout));
-        });
-    });
+    return execFileBuffer("wl-paste", args);
 }
 async function runClipboard(runner, command, args, stdin) {
     try {
@@ -448,7 +457,10 @@ export async function normalizeImageBuffer(data, options = {}) {
     }
     const normalizedMime = (options.mediaType || "image/png").toLowerCase();
     const ext = MIME_TO_EXTENSION[normalizedMime] ?? "png";
-    const dir = await mkdtemp(join(tmpdir(), "omachatgpt-clip-"));
+    const parentDir = options.tempParentDir || stateDir();
+    await mkdir(parentDir, { recursive: true, mode: 0o700 });
+    await chmod(parentDir, 0o700).catch(() => undefined);
+    const dir = await mkdtemp(join(parentDir, "clip-"));
     await chmod(dir, 0o700).catch(() => undefined);
     const tempPath = join(dir, `clipboard.${ext}`);
     try {

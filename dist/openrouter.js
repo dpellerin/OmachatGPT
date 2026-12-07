@@ -367,7 +367,15 @@ function isBeamModel(model) {
 }
 function beamQuotedHistoryEntry(message) {
     const speaker = message.role === "user" ? "User" : "Assistant";
-    return `${speaker}: ${message.text}`;
+    const parts = [];
+    if (message.text)
+        parts.push(message.text);
+    if (message.attachments && message.attachments.length > 0) {
+        for (let i = 0; i < message.attachments.length; i++) {
+            parts.push("[Earlier image omitted]");
+        }
+    }
+    return `${speaker}: ${parts.join("\n")}`;
 }
 function isCacheControlRejection(error) {
     return (error instanceof OpenRouterError &&

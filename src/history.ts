@@ -52,6 +52,10 @@ function normalizeWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+export function imageFallbackLabel(count: number): string {
+  return count === 1 ? "Image" : `${count} images`;
+}
+
 export function latestMessagePreview(messages: ChatMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
@@ -65,7 +69,7 @@ export function latestMessagePreview(messages: ChatMessage[]): string {
     }
     const attachmentCount = message.attachments?.length ?? 0;
     if (attachmentCount > 0) {
-      return attachmentCount === 1 ? "Image" : `${attachmentCount} images`;
+      return imageFallbackLabel(attachmentCount);
     }
   }
   return "";
@@ -99,7 +103,7 @@ function tokenize(query: string): string[] {
   return terms;
 }
 
-function compareUpdatedAtDesc(lhs: SavedConversation, rhs: SavedConversation): number {
+export function compareUpdatedAtDesc(lhs: SavedConversation, rhs: SavedConversation): number {
   const lTime = Date.parse(lhs.updatedAt);
   const rTime = Date.parse(rhs.updatedAt);
   if (!Number.isNaN(lTime) && !Number.isNaN(rTime) && lTime !== rTime) {

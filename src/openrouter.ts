@@ -447,7 +447,14 @@ function isBeamModel(model: string): boolean {
 
 function beamQuotedHistoryEntry(message: ChatMessage): string {
   const speaker = message.role === "user" ? "User" : "Assistant";
-  return `${speaker}: ${message.text}`;
+  const parts: string[] = [];
+  if (message.text) parts.push(message.text);
+  if (message.attachments && message.attachments.length > 0) {
+    for (let i = 0; i < message.attachments.length; i++) {
+      parts.push("[Earlier image omitted]");
+    }
+  }
+  return `${speaker}: ${parts.join("\n")}`;
 }
 
 function isCacheControlRejection(error: unknown): error is OpenRouterError {

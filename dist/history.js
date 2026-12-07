@@ -44,6 +44,9 @@ export function isConversationExpired(updatedAt, retention, now = new Date()) {
 function normalizeWhitespace(text) {
     return text.replace(/\s+/g, " ").trim();
 }
+export function imageFallbackLabel(count) {
+    return count === 1 ? "Image" : `${count} images`;
+}
 export function latestMessagePreview(messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
@@ -59,7 +62,7 @@ export function latestMessagePreview(messages) {
         }
         const attachmentCount = message.attachments?.length ?? 0;
         if (attachmentCount > 0) {
-            return attachmentCount === 1 ? "Image" : `${attachmentCount} images`;
+            return imageFallbackLabel(attachmentCount);
         }
     }
     return "";
@@ -91,7 +94,7 @@ function tokenize(query) {
     }
     return terms;
 }
-function compareUpdatedAtDesc(lhs, rhs) {
+export function compareUpdatedAtDesc(lhs, rhs) {
     const lTime = Date.parse(lhs.updatedAt);
     const rTime = Date.parse(rhs.updatedAt);
     if (!Number.isNaN(lTime) && !Number.isNaN(rTime) && lTime !== rTime) {
