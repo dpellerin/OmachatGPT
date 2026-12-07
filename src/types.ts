@@ -12,6 +12,7 @@ export interface ChatMessage {
   id: string;
   role: Role;
   text: string;
+  reasoning?: string;
 }
 
 export interface ErrorDetails {
@@ -32,6 +33,11 @@ export interface SavedConversation {
   messages: ChatMessage[];
 }
 
+export interface HistoryMatchRange {
+  start: number;
+  end: number;
+}
+
 export interface HistoryEntry {
   id: string;
   title: string;
@@ -39,6 +45,9 @@ export interface HistoryEntry {
   preview: string;
   model: string;
   messageCount: number;
+  titleMatchRanges: HistoryMatchRange[];
+  previewMatchRanges: HistoryMatchRange[];
+  firstMatchingMessageId: string | null;
 }
 
 export interface ActiveStateRecord {

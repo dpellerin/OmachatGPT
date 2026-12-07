@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {mkdtemp, readFile, writeFile} from "node:fs/promises";
+import {mkdir, mkdtemp, readdir, readFile, writeFile} from "node:fs/promises";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {ChatClient} from "../src/client.js";
 import {OpenRouterError, saveOpenRouterConfig} from "../src/openrouter.js";
-import {loadState} from "../src/state.js";
+import {attachmentsDir, loadState, saveActiveConversation} from "../src/state.js";
 
 function sseResponse(events: Array<Record<string, unknown>>): Response {
   const encoder = new TextEncoder();
@@ -728,8 +728,11 @@ test("History operations are blocked while a turn is active", async () => {
     await client.send("Hold on");
 
     await assert.rejects(client.listHistory(), /wait for the current response/i);
+    await assert.rejects(client.searchHistory("hold"), /wait for the current response/i);
     await assert.rejects(client.openConversation("any"), /wait for the current response/i);
     await assert.rejects(client.deleteConversation("any"), /wait for the current response/i);
+    await assert.rejects(client.setRetention("7d"), /wait for the current response/i);
+    await assert.rejects(client.clearHistory(), /wait for the current response/i);
 
     releaseTurn();
     await done;
@@ -738,6 +741,115 @@ test("History operations are blocked while a turn is active", async () => {
     assert.equal(history.length, 1);
   } finally {
     releaseTurn();
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("ChatClient prunes expired conversations on startup, previews retention shortening, and clears all history", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-retention-client-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const stateFile = join(stateDir, "state.json");
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  const now = new Date("2026-12-07T00:00:00.000Z");
+
+  // 45 days old -> expired under default 30d
+  await saveActiveConversation(
+    {
+      id: "expired-on-startup",
+      title: "Ancient conversation",
+      createdAt: "2026-10-20T00:00:00.000Z",
+      updatedAt: "2026-10-20T00:00:00.000Z",
+      model: "deepseek/deepseek-v4.1-flash",
+      messages: [{id: "m0", role: "user", text: "Old message"}],
+    },
+    stateFile,
+    "30d",
+  );
+  // 15 days old -> survives 30d, pruned if shortened to 7d
+  await saveActiveConversation(
+    {
+      id: "mid-age",
+      title: "Kyoto ramen notes",
+      createdAt: "2026-11-22T00:00:00.000Z",
+      updatedAt: "2026-11-22T00:00:00.000Z",
+      model: "deepseek/deepseek-v4.1-flash",
+      messages: [
+        {id: "m1", role: "user", text: "Where to eat ramen in Kyoto?"},
+        {id: "m2", role: "assistant", text: "Try Ichiran or Gogyo.", reasoning: "Hidden Beam thoughts about sushi"},
+      ],
+    },
+    stateFile,
+    "30d",
+  );
+  // 2 days old -> survives 7d
+  await saveActiveConversation(
+    {
+      id: "recent-conv",
+      title: "Recent chat",
+      createdAt: "2026-12-05T00:00:00.000Z",
+      updatedAt: "2026-12-05T00:00:00.000Z",
+      model: "deepseek/deepseek-v4.1-flash",
+      messages: [{id: "m3", role: "user", text: "Hello recent"}],
+    },
+    stateFile,
+    "30d",
+  );
+
+  await mkdir(join(attachmentsDir(stateFile), "recent-conv"), {recursive: true});
+  await writeFile(join(attachmentsDir(stateFile), "recent-conv", "shot.png"), "png");
+
+  const client = new ChatClient({
+    statePath: stateFile,
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    now: () => now,
+  });
+
+  try {
+    const ready = await client.connect();
+    assert.equal(ready.retention, "30d");
+    assert.equal(ready.conversationId, "recent-conv");
+
+    // Startup pruned expired-on-startup automatically
+    const afterStartup = await client.listHistory();
+    assert.deepEqual(afterStartup.map((h) => h.id), ["recent-conv", "mid-age"]);
+
+    // Search excludes Beam reasoning ("sushi") and finds visible match ("ramen")
+    assert.deepEqual(await client.searchHistory("sushi"), []);
+    const found = await client.searchHistory("kyoto ramen");
+    assert.deepEqual(found.map((h) => h.id), ["mid-age"]);
+    assert.equal(found[0]?.firstMatchingMessageId, "m1");
+
+    // Pre-flight preview of shortening to 7d reports exact count without deleting
+    const preview = await client.previewRetentionPrune("7d");
+    assert.equal(preview.retention, "7d");
+    assert.equal(preview.isShorter, true);
+    assert.equal(preview.pruneCount, 1);
+    assert.equal((await client.listHistory()).length, 2);
+
+    // Applying 7d prunes mid-age and persists retention in v4 state
+    const updated = await client.setRetention("7d");
+    assert.equal(updated.retention, "7d");
+    assert.equal(updated.removedCount, 1);
+    assert.deepEqual(updated.removedConversationIds, ["mid-age"]);
+    assert.equal(updated.clearedActiveConversation, false);
+    assert.deepEqual(updated.history.map((h) => h.id), ["recent-conv"]);
+    assert.equal((await loadState(stateFile))?.retention, "7d");
+
+    // Clear All removes remaining conversation, attachments, and resets active conversation
+    const cleared = await client.clearHistory();
+    assert.equal(cleared.removedCount, 1);
+    assert.equal(cleared.clearedActiveConversation, true);
+    assert.equal(cleared.readyState.conversationId, null);
+    assert.deepEqual(cleared.readyState.messages, []);
+    assert.equal(cleared.readyState.retention, "7d");
+    assert.deepEqual(cleared.history, []);
+    assert.deepEqual(await readdir(attachmentsDir(stateFile)), []);
+  } finally {
     await client.close();
     delete process.env.OMACHATGPT_STATE_DIR;
   }

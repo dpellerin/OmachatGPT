@@ -315,3 +315,125 @@ test("BarWidget pull-down menu includes History with h accelerator", () => {
     assert.deepEqual(triggered, ["history"]);
   }
 });
+
+test("History search input lets plain Backspace/Delete edit query while Ctrl+Backspace/Delete triggers delete", () => {
+  const searchIdx = panel.indexOf("id: historySearchField");
+  assert.ok(searchIdx !== -1, "historySearchField exists in Panel.qml");
+  const searchSection = panel.slice(searchIdx);
+  const searchHandler = searchSection.match(/Keys\.onPressed: function\(event\) \{([\s\S]*?)\n                \}/)?.[1];
+  assert.ok(searchHandler, "historySearchField key handler exists");
+
+  const calls: string[] = [];
+  const root = {
+    pendingDeleteEntry: null,
+    moveHistorySelection(delta: number) { calls.push(`move:${delta}`); },
+    openSelectedHistoryConversation() { calls.push("open"); },
+    requestDeleteSelectedHistoryConversation() { calls.push("requestDelete"); },
+    confirmDeleteHistoryConversation() { calls.push("confirmDelete"); },
+    cancelDeleteHistoryConversation() { calls.push("cancelDelete"); },
+    newChat() { calls.push("newChat"); },
+    closeHistory() { calls.push("closeHistory"); },
+  };
+
+  for (const key of [Qt.Key_Backspace, Qt.Key_Delete]) {
+    calls.length = 0;
+    const plain = {key, modifiers: 0, accepted: false};
+    runInNewContext(searchHandler!, {Qt, event: plain, root});
+    assert.deepEqual(calls, []);
+    assert.equal(plain.accepted, false);
+
+    calls.length = 0;
+    const ctrl = {key, modifiers: Qt.ControlModifier, accepted: false};
+    runInNewContext(searchHandler!, {Qt, event: ctrl, root});
+    assert.deepEqual(calls, ["requestDelete"]);
+    assert.equal(ctrl.accepted, true);
+  }
+});
+
+test("handleBackendLine handles retentionPreview confirmation, retentionUpdated, and historyCleared", () => {
+  const handleBody = panel.match(/function handleBackendLine\(line\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(handleBody, "handleBackendLine() function exists");
+
+  const runEvent = (event: Record<string, unknown>) => {
+    const sent: Array<Record<string, unknown>> = [];
+    const clearedDrafts: string[] = [];
+    const root: Record<string, unknown> = {
+      opened: true,
+      connected: true,
+      thinking: false,
+      historyRetention: "30d",
+      pendingRetention: "",
+      pendingRetentionPruneCount: 0,
+      pendingClearAllHistory: false,
+      historySettingsStatus: "",
+      historyEntries: [{id: "c1"}],
+      historyQuery: "ramen",
+      selectedHistoryIndex: 0,
+      draftsByConversation: {c1: "draft"},
+      blankDraft: "blank",
+      sendCommand(cmd: Record<string, unknown>) { sent.push({...cmd}); },
+      clearDraftForConversation(id: string) { clearedDrafts.push(id); },
+      retentionDisplayName(r: string) { return r === "7d" ? "7 days" : r; },
+    };
+    runInNewContext(`(function() {${handleBody!}})()`, {
+      line: JSON.stringify(event),
+      root,
+      backend: {running: true},
+      Qt: {callLater(fn: () => void) { fn(); }},
+    });
+    return {sent, clearedDrafts, root};
+  };
+
+  // Shortening with pruneCount > 0 opens confirmation instead of sending setRetention immediately
+  const confirmFlow = runEvent({type: "retentionPreview", retention: "7d", pruneCount: 3, isShorter: true, totalCount: 5});
+  assert.equal(confirmFlow.root.pendingRetention, "7d");
+  assert.equal(confirmFlow.root.pendingRetentionPruneCount, 3);
+  assert.deepEqual(confirmFlow.sent, []);
+
+  // Lengthening (or pruneCount === 0) applies setRetention immediately
+  const immediateFlow = runEvent({type: "retentionPreview", retention: "90d", pruneCount: 0, isShorter: false, totalCount: 5});
+  assert.equal(immediateFlow.root.pendingRetention, "");
+  assert.deepEqual(immediateFlow.sent, [{type: "setRetention", retention: "90d"}]);
+
+  // retentionUpdated updates policy and clears removed drafts
+  const updated = runEvent({
+    type: "retentionUpdated",
+    retention: "7d",
+    removedCount: 1,
+    removedConversationIds: ["c1"],
+    clearedActiveConversation: false,
+    history: [],
+  });
+  assert.equal(updated.root.historyRetention, "7d");
+  assert.deepEqual(updated.clearedDrafts, ["c1"]);
+  assert.match(String(updated.root.historySettingsStatus), /7 days/);
+
+  // historyCleared resets drafts, query, and history entries
+  const cleared = runEvent({type: "historyCleared", removedCount: 2, removedConversationIds: ["c1", "c2"], history: []});
+  assert.equal(cleared.root.pendingClearAllHistory, false);
+  assert.equal(cleared.root.historyQuery, "");
+  assert.deepEqual({...cleared.root.draftsByConversation as Record<string, unknown>}, {});
+  assert.equal(cleared.root.blankDraft, "");
+  assert.deepEqual([...(cleared.root.historyEntries as unknown[])], []);
+});
+
+test("Panel.qml supports highlightRangesHtml and jump-to-match scrollToMessageId", () => {
+  const hlBody = panel.match(/function highlightRangesHtml\(text, ranges\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(hlBody, "highlightRangesHtml exists");
+  const escapeHtml = (value: string) =>
+    String(value || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  const html = runInNewContext(`(function() {${hlBody!}})()`, {
+    text: "Best <ramen> in Kyoto",
+    ranges: [{start: 6, end: 11}, {start: 16, end: 21}],
+    root: {accent: "#7aa2f7", escapeHtml},
+  });
+  assert.match(String(html), /&lt;<span[^>]*><b>ramen<\/b><\/span>&gt;/);
+  assert.match(String(html), /<span[^>]*><b>Kyoto<\/b><\/span>/);
+
+  assert.match(panel, /function scrollToMessageId\(messageId\)/);
+  assert.match(panel, /pendingJumpMessageId/);
+});

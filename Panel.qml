@@ -22,6 +22,20 @@ Item {
   property var historyEntries: []
   property int selectedHistoryIndex: 0
   property var pendingDeleteEntry: null
+  property string historyQuery: ""
+  property string pendingJumpMessageId: ""
+  property string historyRetention: "30d"
+  property string pendingRetention: ""
+  property int pendingRetentionPruneCount: 0
+  property bool pendingClearAllHistory: false
+  property string historySettingsStatus: ""
+  readonly property var retentionOptions: [
+    { value: "7d", label: "7 days" },
+    { value: "30d", label: "30 days" },
+    { value: "90d", label: "90 days" },
+    { value: "1y", label: "1 year" },
+    { value: "forever", label: "Forever" }
+  ]
   property var draftsByConversation: ({})
   property string blankDraft: ""
   property string pendingOpenAction: ""
@@ -183,7 +197,7 @@ Item {
   function focusActiveView() {
     if (!root.opened) return
     if (root.settingsOpen) keyField.forceActiveFocus()
-    else if (root.historyOpen) historyContainer.forceActiveFocus()
+    else if (root.historyOpen) historySearchField.forceActiveFocus()
     else if (root.thinking || !prompt.enabled) card.forceActiveFocus()
     else prompt.forceActiveFocus()
   }
@@ -195,6 +209,10 @@ Item {
     root.pendingDeleteEntry = null
     root.settingsOpen = true
     root.settingsError = ""
+    root.pendingRetention = ""
+    root.pendingRetentionPruneCount = 0
+    root.pendingClearAllHistory = false
+    root.historySettingsStatus = ""
     root.updateOpenRouterStatus(false)
     Qt.callLater(function() {
       root.focusActiveView()
@@ -205,9 +223,59 @@ Item {
     root.settingsOpen = false
     root.recordingShortcut = false
     root.settingsError = ""
+    root.pendingRetention = ""
+    root.pendingRetentionPruneCount = 0
+    root.pendingClearAllHistory = false
+    root.historySettingsStatus = ""
     Qt.callLater(function() {
       root.focusActiveView()
     })
+  }
+
+  function retentionDisplayName(value) {
+    for (var i = 0; i < root.retentionOptions.length; i++) {
+      if (root.retentionOptions[i].value === value) return root.retentionOptions[i].label
+    }
+    return String(value || "30 days")
+  }
+
+  function requestRetentionChange(value) {
+    var next = String(value || "")
+    if (!root.connected || root.thinking || root.modelChangePending || next === "" || next === root.historyRetention) return
+    root.pendingClearAllHistory = false
+    root.historySettingsStatus = ""
+    root.sendCommand({ type: "previewRetentionPrune", retention: next })
+  }
+
+  function cancelRetentionChange() {
+    root.pendingRetention = ""
+    root.pendingRetentionPruneCount = 0
+  }
+
+  function confirmRetentionChange() {
+    var next = root.pendingRetention
+    root.pendingRetention = ""
+    root.pendingRetentionPruneCount = 0
+    if (!next || !root.connected || root.thinking || root.modelChangePending) return
+    root.sendCommand({ type: "setRetention", retention: next })
+  }
+
+  function requestClearAllHistory() {
+    if (!root.connected || root.thinking || root.modelChangePending) return
+    root.pendingRetention = ""
+    root.pendingRetentionPruneCount = 0
+    root.pendingClearAllHistory = true
+    root.historySettingsStatus = ""
+  }
+
+  function cancelClearAllHistory() {
+    root.pendingClearAllHistory = false
+  }
+
+  function confirmClearAllHistory() {
+    root.pendingClearAllHistory = false
+    if (!root.connected || root.thinking || root.modelChangePending) return
+    root.sendCommand({ type: "clearHistory" })
   }
 
   function toggleSettings() {
@@ -273,6 +341,7 @@ Item {
     root.settingsOpen = false
     root.historyOpen = true
     root.pendingDeleteEntry = null
+    root.historyQuery = ""
     root.selectedHistoryIndex = 0
     root.sendCommand({ type: "listHistory" })
     Qt.callLater(function() { root.focusActiveView() })
@@ -282,7 +351,18 @@ Item {
     if (!root.historyOpen) return
     root.historyOpen = false
     root.pendingDeleteEntry = null
+    root.historyQuery = ""
     Qt.callLater(function() { root.focusActiveView() })
+  }
+
+  function updateHistoryQuery(query) {
+    var next = String(query || "")
+    if (next === root.historyQuery) return
+    root.historyQuery = next
+    root.selectedHistoryIndex = 0
+    if (!root.connected || root.thinking || root.modelChangePending) return
+    if (next.trim() === "") root.sendCommand({ type: "listHistory" })
+    else root.sendCommand({ type: "searchHistory", query: next })
   }
 
   function toggleHistory() {
@@ -300,20 +380,27 @@ Item {
     if (!root.historyOpen || !root.historyEntries) return
     if (root.selectedHistoryIndex < 0 || root.selectedHistoryIndex >= root.historyEntries.length) return
     var entry = root.historyEntries[root.selectedHistoryIndex]
-    if (entry && entry.id) root.openHistoryConversation(String(entry.id))
+    if (entry && entry.id) root.openHistoryConversation(String(entry.id), entry.firstMatchingMessageId || "")
   }
 
-  function openHistoryConversation(conversationId) {
+  function openHistoryConversation(conversationId, firstMatchingMessageId) {
     if (!root.connected || root.thinking || root.modelChangePending) return
     var id = String(conversationId || "")
     if (id === "") return
+    var jumpId = String(firstMatchingMessageId || "")
+    root.pendingJumpMessageId = jumpId
     if (id !== root.activeConversationId) {
       root.saveDraftForCurrentConversation()
       root.restoreDraftForConversation(id)
     }
     root.historyOpen = false
     root.pendingDeleteEntry = null
+    root.historyQuery = ""
     if (id === root.activeConversationId) {
+      if (jumpId !== "") {
+        root.pendingJumpMessageId = ""
+        root.scrollToMessageId(jumpId)
+      }
       Qt.callLater(function() { root.focusActiveView() })
       return
     }
@@ -776,6 +863,16 @@ Item {
     })
   }
 
+  function scrollToMessageId(messageId) {
+    var targetId = String(messageId || "")
+    if (targetId === "") return
+    root.stickToBottomOnLayout = false
+    root.userScrolled = true
+    Qt.callLater(function() {
+      if (conversationView) conversationView.scrollToMessageId(targetId)
+    })
+  }
+
   function replaceMessages(messages) {
     conversation.clear()
     root.userScrolled = false
@@ -791,7 +888,10 @@ Item {
         messageFinal: true
       })
     }
-    root.scrollToEnd()
+    var jumpId = root.pendingJumpMessageId
+    root.pendingJumpMessageId = ""
+    if (jumpId !== "") root.scrollToMessageId(jumpId)
+    else root.scrollToEnd()
   }
 
   function appendDelta(itemId, delta) {
@@ -908,6 +1008,27 @@ Item {
       .replace(/\"/g, "&quot;")
   }
 
+  function highlightRangesHtml(text, ranges) {
+    var source = String(text || "")
+    if (!ranges || !ranges.length) return root.escapeHtml(source)
+    var accentHex = String(root.accent)
+    var out = ""
+    var cursor = 0
+    for (var i = 0; i < ranges.length; i++) {
+      var range = ranges[i]
+      if (!range) continue
+      var start = Math.max(cursor, Math.min(source.length, Number(range.start) || 0))
+      var end = Math.max(start, Math.min(source.length, Number(range.end) || 0))
+      if (start > cursor) out += root.escapeHtml(source.slice(cursor, start))
+      if (end > start) {
+        out += "<span style=\"color: " + accentHex + ";\"><b>" + root.escapeHtml(source.slice(start, end)) + "</b></span>"
+      }
+      cursor = end
+    }
+    if (cursor < source.length) out += root.escapeHtml(source.slice(cursor))
+    return out
+  }
+
   function richMarkdown(markdown, finalized) {
     var source = root.displayMarkdown(markdown, finalized)
     var links = []
@@ -965,6 +1086,7 @@ Item {
         ? Math.max(0, Math.round(Date.now() - root.backendStartedAt))
         : -1
       root.applyOpenRouterPayload(event, false)
+      if (event.retention) root.historyRetention = String(event.retention)
       root.activeConversationId = event.conversationId ? String(event.conversationId) : ""
       if (event.clearedActiveConversation) {
         root.blankDraft = ""
@@ -1004,7 +1126,48 @@ Item {
         : Math.max(0, Math.min(root.selectedHistoryIndex, root.historyEntries.length - 1))
       if (event.removedConversationId) {
         root.clearDraftForConversation(String(event.removedConversationId))
+        if (root.historyOpen && root.historyQuery.trim() !== "") {
+          root.sendCommand({ type: "searchHistory", query: root.historyQuery })
+        }
       }
+    } else if (event.type === "retentionPreview") {
+      var nextRetention = String(event.retention || "")
+      var pruneCount = Number(event.pruneCount) || 0
+      if (event.isShorter && pruneCount > 0) {
+        root.pendingRetention = nextRetention
+        root.pendingRetentionPruneCount = pruneCount
+      } else if (nextRetention !== "") {
+        root.pendingRetention = ""
+        root.pendingRetentionPruneCount = 0
+        root.sendCommand({ type: "setRetention", retention: nextRetention })
+      }
+    } else if (event.type === "retentionUpdated") {
+      if (event.retention) root.historyRetention = String(event.retention)
+      root.pendingRetention = ""
+      root.pendingRetentionPruneCount = 0
+      if (Array.isArray(event.removedConversationIds)) {
+        for (var rIdx = 0; rIdx < event.removedConversationIds.length; rIdx++) {
+          root.clearDraftForConversation(String(event.removedConversationIds[rIdx]))
+        }
+      }
+      if (Array.isArray(event.history)) {
+        root.historyEntries = event.history
+      }
+      var prunedTotal = Number(event.removedCount) || 0
+      var policyLabel = root.retentionDisplayName(root.historyRetention)
+      root.historySettingsStatus = prunedTotal > 0
+        ? ("Retention updated to " + policyLabel + " · " + prunedTotal + " " + (prunedTotal === 1 ? "conversation" : "conversations") + " pruned.")
+        : ("Retention updated to " + policyLabel + ".")
+    } else if (event.type === "historyCleared") {
+      root.pendingClearAllHistory = false
+      root.pendingRetention = ""
+      root.pendingRetentionPruneCount = 0
+      root.historyEntries = []
+      root.historyQuery = ""
+      root.selectedHistoryIndex = 0
+      root.draftsByConversation = ({})
+      root.blankDraft = ""
+      root.historySettingsStatus = "All saved conversations and attachments cleared."
     } else if (event.type === "modelsUpdated") {
       root.applyOpenRouterPayload(event, true)
       root.availableModels = event.models || []
@@ -1809,6 +1972,227 @@ Item {
               }
             }
 
+            // Conversation History Card
+            BorderSurface {
+              width: parent.width
+              implicitHeight: historySettingsColumn.implicitHeight + Style.space(28)
+              color: Style.normalFillFor(root.foreground, root.accent)
+              borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+              radius: Style.cornerRadius
+              padding: Style.space(14)
+
+              Column {
+                id: historySettingsColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Style.space(14)
+                spacing: Style.space(10)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: "Conversation History"
+                  color: root.foreground
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.subtitle
+                  font.bold: true
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: "Keep saved conversations based on their last message activity. Old conversations are pruned automatically on startup."
+                  color: root.dim
+                  wrapMode: Text.WordWrap
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                }
+
+                Flow {
+                  width: parent.width
+                  spacing: Style.space(6)
+
+                  Repeater {
+                    model: root.retentionOptions
+                    delegate: Button {
+                      required property var modelData
+                      text: String(modelData.label)
+                      bordered: true
+                      selected: root.historyRetention === String(modelData.value)
+                      enabled: root.connected && !root.thinking && !root.modelChangePending
+                      opacity: enabled ? 1.0 : 0.5
+                      foreground: root.foreground
+                      accent: root.accent
+                      fontFamily: Style.font.family
+                      fontSize: Style.font.caption
+                      horizontalPadding: Style.space(10)
+                      verticalPadding: Style.space(4)
+                      onClicked: root.requestRetentionChange(modelData.value)
+                    }
+                  }
+                }
+
+                // Shortening retention confirmation banner
+                BorderSurface {
+                  visible: root.pendingRetention !== ""
+                  width: parent.width
+                  implicitHeight: retentionConfirmColumn.implicitHeight + Style.space(18)
+                  color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.14)
+                  borderSpec: Border.controlSpec("focus", root.urgent, root.urgent)
+                  radius: Style.cornerRadius
+
+                  Column {
+                    id: retentionConfirmColumn
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: Style.space(10)
+                    anchors.rightMargin: Style.space(10)
+                    spacing: Style.space(8)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      width: parent.width
+                      text: "Shortening retention to " + root.retentionDisplayName(root.pendingRetention)
+                        + " will permanently delete " + root.pendingRetentionPruneCount + " saved "
+                        + (root.pendingRetentionPruneCount === 1 ? "conversation" : "conversations") + "."
+                      color: root.foreground
+                      wrapMode: Text.WordWrap
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: true
+                    }
+
+                    Row {
+                      spacing: Style.space(6)
+
+                      Button {
+                        text: "Cancel"
+                        bordered: true
+                        foreground: root.foreground
+                        accent: root.accent
+                        fontFamily: Style.font.family
+                        fontSize: Style.font.caption
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(3)
+                        onClicked: root.cancelRetentionChange()
+                      }
+
+                      Button {
+                        text: "Delete " + root.pendingRetentionPruneCount + " & Apply"
+                        bordered: true
+                        selected: true
+                        foreground: root.foreground
+                        accent: root.urgent
+                        fontFamily: Style.font.family
+                        fontSize: Style.font.caption
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(3)
+                        onClicked: root.confirmRetentionChange()
+                      }
+                    }
+                  }
+                }
+
+                // Clear All History confirmation banner
+                BorderSurface {
+                  visible: root.pendingClearAllHistory
+                  width: parent.width
+                  implicitHeight: clearAllConfirmColumn.implicitHeight + Style.space(18)
+                  color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.14)
+                  borderSpec: Border.controlSpec("focus", root.urgent, root.urgent)
+                  radius: Style.cornerRadius
+
+                  Column {
+                    id: clearAllConfirmColumn
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: Style.space(10)
+                    anchors.rightMargin: Style.space(10)
+                    spacing: Style.space(8)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      width: parent.width
+                      text: "Delete all saved conversations and local image attachments? This cannot be undone."
+                      color: root.foreground
+                      wrapMode: Text.WordWrap
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: true
+                    }
+
+                    Row {
+                      spacing: Style.space(6)
+
+                      Button {
+                        text: "Cancel"
+                        bordered: true
+                        foreground: root.foreground
+                        accent: root.accent
+                        fontFamily: Style.font.family
+                        fontSize: Style.font.caption
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(3)
+                        onClicked: root.cancelClearAllHistory()
+                      }
+
+                      Button {
+                        text: "Clear All History"
+                        bordered: true
+                        selected: true
+                        foreground: root.foreground
+                        accent: root.urgent
+                        fontFamily: Style.font.family
+                        fontSize: Style.font.caption
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(3)
+                        onClicked: root.confirmClearAllHistory()
+                      }
+                    }
+                  }
+                }
+
+                Item {
+                  width: parent.width
+                  height: Style.spacing.controlHeight
+
+                  Text {
+                    textFormat: Text.PlainText
+                    anchors.left: parent.left
+                    anchors.right: clearAllHistoryButton.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.historySettingsStatus !== ""
+                      ? root.historySettingsStatus
+                      : "Removes all saved conversations and attachments."
+                    color: root.dim
+                    elide: Text.ElideRight
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  Button {
+                    id: clearAllHistoryButton
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Clear All History…"
+                    bordered: true
+                    enabled: root.connected && !root.thinking && !root.modelChangePending
+                    opacity: enabled ? 1.0 : 0.5
+                    foreground: root.urgent
+                    accent: root.urgent
+                    fontFamily: Style.font.family
+                    fontSize: Style.font.caption
+                    horizontalPadding: Style.space(10)
+                    verticalPadding: Style.space(4)
+                    onClicked: root.requestClearAllHistory()
+                  }
+                }
+              }
+            }
+
             // Shortcut & Bar Info Card
             BorderSurface {
               width: parent.width
@@ -1900,6 +2284,73 @@ Item {
             anchors.fill: parent
             spacing: Style.space(8)
 
+            // History search bar
+            Item {
+              id: historySearchRow
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              TextField {
+                id: historySearchField
+                anchors.left: parent.left
+                anchors.right: clearHistorySearchButton.visible ? clearHistorySearchButton.left : parent.right
+                anchors.rightMargin: clearHistorySearchButton.visible ? Style.space(6) : 0
+                anchors.verticalCenter: parent.verticalCenter
+                height: Style.spacing.controlHeight
+                placeholderText: "Search conversations…"
+                text: root.historyQuery
+                foreground: root.foreground
+                accent: root.accent
+                onTextChanged: root.updateHistoryQuery(text)
+                Keys.priority: Keys.BeforeItem
+                Keys.onPressed: function(event) {
+                  if (event.key === Qt.Key_Escape) {
+                    if (root.pendingDeleteEntry) root.cancelDeleteHistoryConversation()
+                    else root.closeHistory()
+                    event.accepted = true
+                  } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
+                    root.closeHistory()
+                    event.accepted = true
+                  } else if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_N) {
+                    root.newChat()
+                    event.accepted = true
+                  } else if (event.key === Qt.Key_Up) {
+                    root.moveHistorySelection(-1)
+                    event.accepted = true
+                  } else if (event.key === Qt.Key_Down) {
+                    root.moveHistorySelection(1)
+                    event.accepted = true
+                  } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                    if (root.pendingDeleteEntry) root.confirmDeleteHistoryConversation()
+                    else root.openSelectedHistoryConversation()
+                    event.accepted = true
+                  } else if ((event.modifiers & Qt.ControlModifier)
+                             && (event.key === Qt.Key_Backspace || event.key === Qt.Key_Delete)) {
+                    root.requestDeleteSelectedHistoryConversation()
+                    event.accepted = true
+                  }
+                }
+              }
+
+              PanelActionButton {
+                id: clearHistorySearchButton
+                visible: root.historyQuery !== ""
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                size: Style.space(26)
+                iconText: "󰅖"
+                tooltipText: "Clear search"
+                foreground: root.dim
+                hoverColor: root.foreground
+                fontFamily: Style.font.family
+                fontSize: Style.font.caption
+                onClicked: {
+                  root.updateHistoryQuery("")
+                  historySearchField.forceActiveFocus()
+                }
+              }
+            }
+
             // Delete confirmation banner
             BorderSurface {
               visible: root.pendingDeleteEntry !== null
@@ -1972,7 +2423,7 @@ Item {
             Flickable {
               id: historyScroll
               width: parent.width
-              height: parent.height - (root.pendingDeleteEntry !== null ? (Style.space(52)) : 0)
+              height: parent.height - historySearchRow.height - Style.space(8) - (root.pendingDeleteEntry !== null ? Style.space(52) : 0)
               contentWidth: width
               contentHeight: historyColumn.implicitHeight
               clip: true
@@ -2009,7 +2460,7 @@ Item {
                       hoverEnabled: true
                       cursorShape: Qt.PointingHandCursor
                       onEntered: root.selectedHistoryIndex = historyRow.index
-                      onClicked: root.openHistoryConversation(historyRow.modelData.id)
+                      onClicked: root.openHistoryConversation(historyRow.modelData.id, historyRow.modelData.firstMatchingMessageId || "")
                     }
 
                     Column {
@@ -2034,10 +2485,10 @@ Item {
                           spacing: Style.space(6)
 
                           Text {
-                            textFormat: Text.PlainText
+                            textFormat: Text.RichText
                             width: Math.min(implicitWidth, titleAndBadge.width - (currentBadge.visible ? currentBadge.width + Style.space(6) : 0))
                             anchors.verticalCenter: parent.verticalCenter
-                            text: String(historyRow.modelData.title || "New chat")
+                            text: root.highlightRangesHtml(String(historyRow.modelData.title || "New chat"), historyRow.modelData.titleMatchRanges)
                             color: root.foreground
                             font.family: Style.font.family
                             font.pixelSize: Style.font.bodySmall
@@ -2100,9 +2551,9 @@ Item {
 
                       Text {
                         visible: String(historyRow.modelData.preview || "") !== ""
-                        textFormat: Text.PlainText
+                        textFormat: Text.RichText
                         width: parent.width
-                        text: String(historyRow.modelData.preview || "")
+                        text: root.highlightRangesHtml(String(historyRow.modelData.preview || ""), historyRow.modelData.previewMatchRanges)
                         color: root.dim
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
@@ -2118,7 +2569,9 @@ Item {
                 anchors.centerIn: parent
                 width: parent.width - Style.space(36)
                 visible: root.historyEntries.length === 0
-                text: "No saved conversations yet.\n\nConversations with at least one message are saved automatically."
+                text: root.historyQuery.trim() !== ""
+                  ? "No matching conversations."
+                  : "No saved conversations yet.\n\nConversations with at least one message are saved automatically."
                 color: root.dim
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
@@ -2206,6 +2659,23 @@ Item {
               }
               contentY = Math.max(0, Math.min(lastItem.y, maxContentY))
               updateNearBottom()
+            }
+
+            function scrollToMessageId(messageId) {
+              var targetId = String(messageId || "")
+              if (targetId === "" || conversation.count === 0) return
+              for (var i = 0; i < conversation.count; i++) {
+                if (conversation.get(i).messageId === targetId) {
+                  var item = messageRepeater.itemAt(i)
+                  if (item) {
+                    root.stickToBottomOnLayout = false
+                    root.userScrolled = true
+                    contentY = Math.max(0, Math.min(item.y, maxContentY))
+                    updateNearBottom()
+                  }
+                  return
+                }
+              }
             }
 
             onMovingChanged: {

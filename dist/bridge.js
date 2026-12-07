@@ -201,7 +201,54 @@ async function handle(command) {
     }
     if (command.type === "listHistory") {
         const history = await client.listHistory();
-        emit({ type: "history", history });
+        emit({ type: "history", history, query: "" });
+        return;
+    }
+    if (command.type === "searchHistory") {
+        const query = String(command.query || "");
+        const history = await client.searchHistory(query);
+        emit({ type: "history", history, query });
+        return;
+    }
+    if (command.type === "previewRetentionPrune") {
+        const preview = await client.previewRetentionPrune(String(command.retention || ""));
+        emit({
+            type: "retentionPreview",
+            retention: preview.retention,
+            pruneCount: preview.pruneCount,
+            isShorter: preview.isShorter,
+            totalCount: preview.totalCount,
+        });
+        return;
+    }
+    if (command.type === "setRetention") {
+        const result = await client.setRetention(String(command.retention || ""));
+        if (result.clearedActiveConversation && result.readyState) {
+            emitReady(result.readyState, result.readyState.openRouterConfigured
+                ? "New chat"
+                : "Add an OpenRouter API key in Settings to start chatting.", { clearedActiveConversation: true });
+        }
+        emit({
+            type: "retentionUpdated",
+            retention: result.retention,
+            removedCount: result.removedCount,
+            removedConversationIds: result.removedConversationIds,
+            clearedActiveConversation: result.clearedActiveConversation,
+            history: result.history,
+        });
+        return;
+    }
+    if (command.type === "clearHistory") {
+        const result = await client.clearHistory();
+        emitReady(result.readyState, result.readyState.openRouterConfigured
+            ? "New chat"
+            : "Add an OpenRouter API key in Settings to start chatting.", { clearedActiveConversation: true });
+        emit({
+            type: "historyCleared",
+            removedCount: result.removedCount,
+            removedConversationIds: result.removedConversationIds,
+            history: result.history,
+        });
         return;
     }
     if (command.type === "openConversation") {
