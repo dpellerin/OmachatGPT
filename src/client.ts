@@ -88,6 +88,7 @@ interface ActiveExecution {
   itemId: string;
   controller: AbortController;
   streamedText: string;
+  reasoning?: string;
 }
 
 export class ChatClient extends EventEmitter {
@@ -337,7 +338,7 @@ export class ChatClient extends EventEmitter {
   private readyState(resumed = true): ReadyState {
     return {
       conversationId: this.conversationId,
-      messages: this.messages,
+      messages: this.messages.map(({reasoning: _reasoning, ...visible}) => visible),
       resumed,
       model: this.model,
       retention: this.retention,
@@ -453,6 +454,11 @@ export class ChatClient extends EventEmitter {
             this.citationSources.set(source.refId, source);
           }
         },
+        onReasoning: (reasoning) => {
+          if (this.activeExecution?.id === executionId) {
+            execution.reasoning = reasoning || undefined;
+          }
+        },
         onDelta: (rawDelta) => {
           if (this.activeExecution?.id !== executionId) return;
           execution.streamedText += rawDelta;
@@ -497,9 +503,15 @@ export class ChatClient extends EventEmitter {
     }
 
     const rawText = outcome.type === "completed" ? outcome.fullText || execution.streamedText : execution.streamedText;
+    const reasoning = outcome.type === "completed" ? execution.reasoning : undefined;
     const normalized = normalizeAssistantText(rawText, this.citationSources.values());
     if (normalized) {
-      this.messages.push({id: execution.itemId, role: "assistant", text: normalized});
+      this.messages.push({
+        id: execution.itemId,
+        role: "assistant",
+        text: normalized,
+        ...(reasoning ? {reasoning} : {}),
+      });
     }
 
     this.mutationPending = true;

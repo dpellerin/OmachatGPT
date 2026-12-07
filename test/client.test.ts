@@ -742,3 +742,206 @@ test("History operations are blocked while a turn is active", async () => {
     delete process.env.OMACHATGPT_STATE_DIR;
   }
 });
+
+test("ChatClient retries once without cache_control on 422 rejection and keeps it disabled for web-search second pass", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-cache-fallback-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  const bodies: Array<Record<string, unknown>> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    bodies.push(body);
+    if (bodies.length === 1) {
+      return new Response(JSON.stringify({error: {message: "cache_control is not supported"}}), {
+        status: 422,
+        headers: {"Content-Type": "application/json"},
+      });
+    }
+    if (bodies.length === 2) {
+      return sseResponse([
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_1",
+                    function: {name: "web_search", arguments: '{"query":"latest news"}'},
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]);
+    }
+    return sseResponse([{choices: [{delta: {content: "Searched without cache_control."}}]}]);
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+  });
+
+  try {
+    await client.connect();
+    const messages: string[] = [];
+    const done = new Promise<void>((resolve) => client.once("done", resolve));
+    client.on("message", (_id: string, text: string) => messages.push(text));
+
+    await client.send("Any news?");
+    await done;
+
+    assert.equal(bodies.length, 3);
+    assert.deepEqual(bodies[0]?.cache_control, {type: "ephemeral"});
+    assert.equal("cache_control" in (bodies[1] || {}), false);
+    assert.equal("cache_control" in (bodies[2] || {}), false);
+    assert.deepEqual(bodies[2]?.plugins, [{id: "web", max_results: 5}]);
+    assert.equal(messages.at(-1), "Searched without cache_control.");
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("ChatClient persists private Beam reasoning across reload, replays only to Beam, quotes non-Beam turns, and hides it from UI and History", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-beam-continuity-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig(
+    {
+      key: "sk-or-test-key",
+      models: [
+        {model: "deepseek/deepseek-v4.1-flash", displayName: "DeepSeek"},
+        {model: "reflection/beam-1", displayName: "Beam 1"},
+      ],
+    },
+    cfgPath,
+  );
+
+  const bodies: Array<Record<string, unknown>> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    bodies.push(body);
+    if (bodies.length === 1) {
+      return sseResponse([{choices: [{delta: {content: "DeepSeek initial reply"}}]}]);
+    }
+    if (bodies.length === 2) {
+      return sseResponse([
+        {choices: [{delta: {reasoning: "Beam private step 1. "}}]},
+        {choices: [{delta: {reasoning_content: "Beam private step 2."}}]},
+        {choices: [{delta: {content: "Beam visible reply"}}]},
+      ]);
+    }
+    if (bodies.length === 3) {
+      return sseResponse([
+        {choices: [{delta: {reasoning: "Beam follow-up thought"}}]},
+        {choices: [{delta: {content: "Beam second reply"}}]},
+      ]);
+    }
+    return sseResponse([{choices: [{delta: {content: "Back on DeepSeek"}}]}]);
+  };
+
+  const client1 = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+  });
+
+  const emittedDeltas: string[] = [];
+  const emittedMessages: string[] = [];
+
+  try {
+    await client1.connect();
+    client1.on("delta", (delta: string) => emittedDeltas.push(delta));
+    client1.on("message", (_id: string, text: string) => emittedMessages.push(text));
+
+    // Turn 1: non-Beam model
+    let done = new Promise<void>((resolve) => client1.once("done", resolve));
+    await client1.send("Start on DeepSeek");
+    await done;
+
+    // Switch to Beam mid-conversation -> Turn 2
+    await client1.selectModel("reflection/beam-1");
+    done = new Promise<void>((resolve) => client1.once("done", resolve));
+    await client1.send("Continue on Beam");
+    await done;
+
+    // Verify Turn 2 quoted the earlier non-Beam turn into user context
+    const turn2Messages = bodies[1]?.messages as Array<Record<string, unknown>>;
+    assert.equal(turn2Messages.length, 2);
+    assert.equal(
+      turn2Messages[1]?.content,
+      "[Earlier conversation, supplied as context only:\nUser: Start on DeepSeek\n\nAssistant: DeepSeek initial reply\nEnd of earlier conversation.]\n\nContinue on Beam",
+    );
+    assert.deepEqual(bodies[1]?.reasoning, {effort: "low", exclude: false});
+
+    // Verify private reasoning was never emitted to Transcript UI or History preview
+    assert.doesNotMatch(emittedDeltas.join(""), /Beam private step/);
+    assert.doesNotMatch(emittedMessages.join("\n"), /Beam private step/);
+    const history = await client1.listHistory();
+    assert.equal(history.length, 1);
+    assert.doesNotMatch(history[0]?.preview || "", /Beam private step/);
+    assert.equal(history[0]?.preview, "Beam visible reply");
+  } finally {
+    await client1.close();
+  }
+
+  // Reconnect a fresh ChatClient from disk and verify reasoning persisted on disk,
+  // is stripped from ReadyState.messages, replayed on Beam Turn 3, and excluded on non-Beam Turn 4.
+  const client2 = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+  });
+
+  try {
+    const ready = await client2.connect();
+    assert.equal(ready.messages.length, 4);
+    for (const msg of ready.messages) {
+      assert.equal("reasoning" in msg, false);
+    }
+
+    // Check saved conversation file on disk contains persisted reasoning on assistant message
+    const saved = await loadState(join(stateDir, "state.json"));
+    assert.equal(saved?.messages[3]?.reasoning, "Beam private step 1. Beam private step 2.");
+
+    // Turn 3: still on Beam -> replays persisted reasoning on Turn 2 assistant message
+    let done = new Promise<void>((resolve) => client2.once("done", resolve));
+    await client2.send("Follow up on Beam");
+    await done;
+
+    const turn3Messages = bodies[2]?.messages as Array<Record<string, unknown>>;
+    assert.equal(turn3Messages.length, 4);
+    assert.deepEqual(turn3Messages[2], {
+      role: "assistant",
+      content: "Beam visible reply",
+      reasoning: "Beam private step 1. Beam private step 2.",
+    });
+
+    // Turn 4: switch back to non-Beam -> reasoning MUST NOT be sent
+    const switched = await client2.selectModel("deepseek/deepseek-v4.1-flash");
+    for (const msg of switched.messages) {
+      assert.equal("reasoning" in msg, false);
+    }
+    done = new Promise<void>((resolve) => client2.once("done", resolve));
+    await client2.send("Back to DeepSeek");
+    await done;
+
+    assert.deepEqual(bodies[3]?.reasoning, {effort: "low", exclude: true});
+    const turn4Messages = bodies[3]?.messages as Array<Record<string, unknown>>;
+    for (const msg of turn4Messages) {
+      assert.equal("reasoning" in msg, false);
+    }
+  } finally {
+    await client2.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});

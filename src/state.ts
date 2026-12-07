@@ -78,6 +78,9 @@ function parseMessages(raw: unknown): ChatMessage[] {
       id: m.id,
       role: m.role,
       text: m.text,
+      ...(m.role === "assistant" && typeof m.reasoning === "string" && m.reasoning.length > 0
+        ? {reasoning: m.reasoning}
+        : {}),
     }));
 }
 
