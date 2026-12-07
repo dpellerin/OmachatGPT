@@ -1837,7 +1837,7 @@ Item {
           id: settingsScroll
           visible: root.settingsOpen
           width: parent.width
-          height: parent.height - Style.space(52)
+          height: parent.height - Style.space(54)
           contentWidth: width
           contentHeight: settingsColumn.implicitHeight
           clip: true
@@ -2530,7 +2530,7 @@ Item {
           visible: !root.settingsOpen && root.helpOpen
           focus: root.helpOpen
           width: parent.width
-          height: parent.height - Style.space(52)
+          height: parent.height - Style.space(54)
           contentWidth: width
           contentHeight: helpColumn.implicitHeight
           clip: true
@@ -2678,7 +2678,7 @@ Item {
           visible: !root.settingsOpen && !root.helpOpen && root.historyOpen
           focus: root.historyOpen
           width: parent.width
-          height: parent.height - Style.space(52)
+          height: parent.height - Style.space(54)
 
           Keys.onPressed: function(event) {
             if (event.key === Qt.Key_Escape) {
@@ -3017,8 +3017,8 @@ Item {
           width: parent.width
           height: Math.max(
             Style.space(120),
-            parent.height - Style.space(116)
-              - Math.max(0, composer.height - Style.spacing.controlHeight)
+            parent.height - Style.space(108)
+              - composer.height
               - (stagedStrip.visible ? stagedStrip.height + Style.space(6) : 0)
           )
 
