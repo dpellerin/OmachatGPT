@@ -42,6 +42,9 @@ Item {
   property var blankDraftAttachments: []
   property var stagedAttachments: []
   property bool fileDialogOpen: false
+  property bool dropTargetActive: false
+  property string lightboxImageUrl: ""
+  readonly property bool lightboxOpen: lightboxImageUrl !== ""
   property string pendingOpenAction: ""
   property string notice: "Starting OmachatGPT…"
   property string modelIndicator: ""
@@ -180,6 +183,8 @@ Item {
     root.historyOpen = false
     root.pendingDeleteEntry = null
     root.recordingShortcut = false
+    root.dropTargetActive = false
+    root.lightboxImageUrl = ""
     modelPopup.close()
     errorDetailsPopup.close()
     if (backend.running) {
@@ -372,6 +377,42 @@ Item {
     }
     root.stagedAttachments = next
     root.sendCommand({ type: "discardStagedImage", attachmentId: id })
+  }
+
+  function parseAttachmentsJson(raw) {
+    if (!raw) return []
+    try {
+      var parsed = JSON.parse(String(raw))
+      return Array.isArray(parsed) ? parsed : []
+    } catch (e) {
+      return []
+    }
+  }
+
+  function openLightbox(url) {
+    var src = String(url || "")
+    if (src === "") return
+    modelPopup.close()
+    errorDetailsPopup.close()
+    root.lightboxImageUrl = src
+    Qt.callLater(function() { if (root.opened) card.forceActiveFocus() })
+  }
+
+  function closeLightbox() {
+    if (root.lightboxImageUrl === "") return
+    root.lightboxImageUrl = ""
+    Qt.callLater(function() { root.focusActiveView() })
+  }
+
+  function pasteFromClipboard() {
+    if (!root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending) {
+      if (prompt) prompt.paste()
+      return
+    }
+    root.sendCommand({
+      type: "pasteClipboardImage",
+      existingCount: root.stagedAttachments ? root.stagedAttachments.length : 0
+    })
   }
 
   function openHistory() {
@@ -807,13 +848,41 @@ Item {
     copyNoticeTimer.restart()
   }
 
+  function copyMessage(body, attachmentsJson) {
+    var text = String(body || "")
+    if (text.trim() === "") {
+      var attachments = root.parseAttachmentsJson(attachmentsJson)
+      if (attachments.length > 0 && attachments[0] && attachments[0].id) {
+        root.sendCommand({
+          type: "copyImageToClipboard",
+          attachmentId: String(attachments[0].id),
+          conversationId: root.activeConversationId
+        })
+        return
+      }
+    }
+    root.copyToClipboard(text, "Message")
+  }
+
   function sendMessage() {
     var text = prompt.text.trim()
     var staged = Array.isArray(root.stagedAttachments) ? root.stagedAttachments : []
     if ((!text && staged.length === 0) || !root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending) return
     var attachmentIds = []
+    var messageAttachments = []
     for (var i = 0; i < staged.length; i++) {
-      if (staged[i] && staged[i].id) attachmentIds.push(String(staged[i].id))
+      if (staged[i] && staged[i].id) {
+        attachmentIds.push(String(staged[i].id))
+        messageAttachments.push({
+          id: String(staged[i].id),
+          mediaType: String(staged[i].mediaType || "image/png"),
+          width: Number(staged[i].width || 0),
+          height: Number(staged[i].height || 0),
+          byteSize: Number(staged[i].byteSize || 0),
+          fileName: String(staged[i].fileName || ""),
+          previewUrl: String(staged[i].previewUrl || "")
+        })
+      }
     }
     var userMessageId = "user-" + Date.now() + "-" + Math.floor(Math.random() * 100000)
     var executionId = "exec-" + Date.now() + "-" + Math.floor(Math.random() * 100000)
@@ -829,10 +898,13 @@ Item {
     errorDetailsPopup.close()
     root.userScrolled = false
     root.nearBottom = true
-    var displayBody = text !== ""
-      ? text
-      : (attachmentIds.length === 1 ? "[Image attached]" : "[" + attachmentIds.length + " images attached]")
-    conversation.append({ messageId: userMessageId, messageRole: "user", body: displayBody, messageFinal: true })
+    conversation.append({
+      messageId: userMessageId,
+      messageRole: "user",
+      body: text,
+      attachmentsJson: JSON.stringify(messageAttachments),
+      messageFinal: true
+    })
     root.streamingId = ""
     root.thinking = true
     root.notice = "Thinking…"
@@ -874,6 +946,8 @@ Item {
     root.settingsOpen = false
     root.historyOpen = false
     root.pendingDeleteEntry = null
+    root.lightboxImageUrl = ""
+    root.dropTargetActive = false
     root.connected = false
     root.lastTurnFailed = false
     root.lastUserMessageId = ""
@@ -941,14 +1015,12 @@ Item {
     for (var i = 0; i < messages.length; i++) {
       var message = messages[i] || {}
       var bodyText = String(message.text || "")
-      var attCount = Array.isArray(message.attachments) ? message.attachments.length : 0
-      if (bodyText === "" && attCount > 0) {
-        bodyText = attCount === 1 ? "[Image attached]" : "[" + attCount + " images attached]"
-      }
+      var attachments = Array.isArray(message.attachments) ? message.attachments : []
       conversation.append({
         messageId: String(message.id || ("message-" + i)),
         messageRole: String(message.role || "assistant"),
         body: bodyText,
+        attachmentsJson: JSON.stringify(attachments),
         messageFinal: true
       })
     }
@@ -969,7 +1041,7 @@ Item {
       }
     }
     root.userScrolled = false
-    conversation.append({ messageId: id, messageRole: "assistant", body: String(delta || ""), messageFinal: false })
+    conversation.append({ messageId: id, messageRole: "assistant", body: String(delta || ""), attachmentsJson: "[]", messageFinal: false })
     root.scrollToLatestMessageTop()
   }
 
@@ -985,7 +1057,7 @@ Item {
       }
     }
     root.userScrolled = false
-    conversation.append({ messageId: id, messageRole: "assistant", body: String(text || ""), messageFinal: true })
+    conversation.append({ messageId: id, messageRole: "assistant", body: String(text || ""), attachmentsJson: "[]", messageFinal: true })
     root.scrollToLatestMessageTop()
   }
 
@@ -1193,6 +1265,33 @@ Item {
         root.stagedAttachments = combined
       }
       if (event.notice) {
+        root.notice = String(event.notice)
+      }
+    } else if (event.type === "clipboardPasteResult") {
+      if (event.hasImage) {
+        var pasted = Array.isArray(event.attachments) ? event.attachments : []
+        if (pasted.length > 0) {
+          var nextStaged = Array.isArray(root.stagedAttachments) ? root.stagedAttachments.slice() : []
+          for (var p = 0; p < pasted.length && nextStaged.length < 5; p++) {
+            nextStaged.push(pasted[p])
+          }
+          root.stagedAttachments = nextStaged
+        }
+        if (event.notice) {
+          root.notice = String(event.notice)
+        }
+      } else {
+        if (event.notice) {
+          root.notice = String(event.notice)
+        }
+        if (prompt) prompt.paste()
+      }
+    } else if (event.type === "imageCopied") {
+      if (event.copied) {
+        root.noticeBeforeCopy = root.notice
+        root.notice = String(event.notice || "Image copied")
+        copyNoticeTimer.restart()
+      } else if (event.notice) {
         root.notice = String(event.notice)
       }
     } else if (event.type === "conversation") {
@@ -1417,7 +1516,8 @@ Item {
 
       Keys.onPressed: function(event) {
         if (event.key === Qt.Key_Escape) {
-          if (errorDetailsPopup.opened) errorDetailsPopup.close()
+          if (root.lightboxOpen) root.closeLightbox()
+          else if (errorDetailsPopup.opened) errorDetailsPopup.close()
           else if (modelPopup.opened) modelPopup.close()
           else if (root.settingsOpen) root.closeSettings()
           else if (root.historyOpen) {
@@ -1446,6 +1546,39 @@ Item {
         onClicked: {
           if (modelPopup.opened) modelPopup.close()
           if (errorDetailsPopup.opened) errorDetailsPopup.close()
+        }
+      }
+
+      DropArea {
+        id: panelDropArea
+        anchors.fill: parent
+        enabled: root.connected && root.openRouterConfigured && !root.thinking && !root.modelChangePending && !root.settingsOpen && !root.historyOpen && !root.lightboxOpen
+        onEntered: function(drag) {
+          if (drag.hasUrls && drag.urls && drag.urls.length > 0) {
+            drag.accept(Qt.CopyAction)
+            root.dropTargetActive = true
+          } else {
+            drag.accepted = false
+          }
+        }
+        onExited: {
+          root.dropTargetActive = false
+        }
+        onDropped: function(drop) {
+          root.dropTargetActive = false
+          if (!drop.hasUrls || !drop.urls || drop.urls.length === 0) return
+          var paths = []
+          for (var i = 0; i < drop.urls.length; i++) {
+            paths.push(String(drop.urls[i]))
+          }
+          if (paths.length > 0) {
+            drop.accept(Qt.CopyAction)
+            root.sendCommand({
+              type: "stageImageFiles",
+              paths: paths,
+              existingCount: root.stagedAttachments ? root.stagedAttachments.length : 0
+            })
+          }
         }
       }
 
@@ -2842,8 +2975,10 @@ Item {
                   required property string messageId
                   required property string messageRole
                   required property string body
+                  required property string attachmentsJson
                   required property bool messageFinal
                   readonly property bool fromUser: messageRole === "user"
+                  readonly property var messageAttachments: root.parseAttachmentsJson(attachmentsJson)
                   width: conversationColumn.width
                   height: messageBubble.height
 
@@ -2895,13 +3030,80 @@ Item {
                           opacity: messageHover.hovered ? 1.0 : 0.72
                           fontFamily: Style.font.family
                           fontSize: Style.font.caption
-                          onClicked: root.copyToClipboard(messageDelegate.body, "Message")
+                          onClicked: root.copyMessage(messageDelegate.body, messageDelegate.attachmentsJson)
+                        }
+                      }
+
+                      Flow {
+                        id: messageAttachmentFlow
+                        visible: messageDelegate.messageAttachments.length > 0
+                        width: parent.width
+                        spacing: Style.space(6)
+
+                        Repeater {
+                          model: messageDelegate.messageAttachments
+
+                          delegate: Rectangle {
+                            required property var modelData
+                            readonly property string thumbUrl: String(modelData && modelData.previewUrl ? modelData.previewUrl : "")
+                            width: Style.space(88)
+                            height: Style.space(88)
+                            radius: Math.max(4, Style.cornerRadius)
+                            color: root.codeBackground
+                            border.width: 1
+                            border.color: Color.popups.border
+                            clip: true
+
+                            Image {
+                              id: savedThumbImage
+                              anchors.fill: parent
+                              source: parent.thumbUrl
+                              fillMode: Image.PreserveAspectCrop
+                              asynchronous: true
+                              cache: false
+                              visible: status === Image.Ready
+                            }
+
+                            Column {
+                              anchors.centerIn: parent
+                              width: parent.width - Style.space(8)
+                              spacing: Style.space(4)
+                              visible: savedThumbImage.status === Image.Error || parent.thumbUrl === ""
+
+                              Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                text: "󰋩"
+                                color: root.dim
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.body
+                              }
+
+                              Text {
+                                width: parent.width
+                                text: "Image unavailable"
+                                color: root.dim
+                                font.family: Style.font.family
+                                font.pixelSize: Math.max(9, Style.font.caption - 1)
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                              }
+                            }
+
+                            MouseArea {
+                              anchors.fill: parent
+                              enabled: savedThumbImage.status === Image.Ready
+                              cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                              onClicked: root.openLightbox(parent.thumbUrl)
+                            }
+                          }
                         }
                       }
 
                       Repeater {
                         model: parent.parent.parent.fromUser
-                          ? [{ kind: "plain", content: parent.parent.parent.body, language: "" }]
+                          ? (parent.parent.parent.body !== ""
+                            ? [{ kind: "plain", content: parent.parent.parent.body, language: "" }]
+                            : [])
                           : root.messageParts(parent.parent.parent.body)
 
                         delegate: Item {
@@ -3379,6 +3581,12 @@ Item {
                       fillMode: Image.PreserveAspectCrop
                       asynchronous: true
                     }
+
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.openLightbox(String(modelData.previewUrl || ""))
+                    }
                   }
 
                   Rectangle {
@@ -3487,12 +3695,16 @@ Item {
                 Keys.priority: Keys.BeforeItem
                 Keys.onPressed: function(event) {
                   if (event.key === Qt.Key_Escape) {
-                    if (errorDetailsPopup.opened) errorDetailsPopup.close()
+                    if (root.lightboxOpen) root.closeLightbox()
+                    else if (errorDetailsPopup.opened) errorDetailsPopup.close()
                     else if (modelPopup.opened) modelPopup.close()
                     else if (root.settingsOpen) root.closeSettings()
                     else if (root.historyOpen) root.closeHistory()
                     else if (root.thinking) root.interrupt()
                     else root.dismiss()
+                    event.accepted = true
+                  } else if ((event.modifiers & Qt.ControlModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_V) {
+                    root.pasteFromClipboard()
                     event.accepted = true
                   } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_W) {
                     root.dismiss()
@@ -3533,6 +3745,129 @@ Item {
               : "Enter send  ·  Shift+Enter newline  ·  Ctrl+K history  ·  Super+N new chat  ·  Ctrl+, settings  ·  Esc close")
           color: root.dim
           horizontalAlignment: Text.AlignHCenter
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+      }
+
+      // ---------- Drag-and-Drop Overlay ----------
+      Rectangle {
+        id: dropTargetOverlay
+        anchors.fill: parent
+        z: 80
+        visible: root.dropTargetActive
+        radius: card.radius
+        color: Qt.rgba(Color.popups.background.r, Color.popups.background.g, Color.popups.background.b, 0.90)
+
+        Canvas {
+          id: dropDashedBorder
+          anchors.fill: parent
+          anchors.margins: Style.space(12)
+          onWidthChanged: requestPaint()
+          onHeightChanged: requestPaint()
+          onVisibleChanged: if (visible) requestPaint()
+          onPaint: {
+            var ctx = getContext("2d")
+            ctx.reset()
+            ctx.strokeStyle = root.accent.toString()
+            ctx.lineWidth = 2
+            ctx.setLineDash([8, 6])
+            var r = Math.max(6, Style.cornerRadius)
+            var x = 2
+            var y = 2
+            var w = width - 4
+            var h = height - 4
+            ctx.beginPath()
+            ctx.moveTo(x + r, y)
+            ctx.lineTo(x + w - r, y)
+            ctx.quadraticCurveTo(x + w, y, x + w, y + r)
+            ctx.lineTo(x + w, y + h - r)
+            ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h)
+            ctx.lineTo(x + r, y + h)
+            ctx.quadraticCurveTo(x, y + h, x, y + h - r)
+            ctx.lineTo(x, y + r)
+            ctx.quadraticCurveTo(x, y, x + r, y)
+            ctx.closePath()
+            ctx.stroke()
+          }
+        }
+
+        Column {
+          anchors.centerIn: parent
+          spacing: Style.space(8)
+
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "󰋩"
+            color: root.accent
+            font.family: Style.font.family
+            font.pixelSize: Style.space(28)
+          }
+
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "Drop images to attach"
+            color: root.foreground
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: true
+          }
+        }
+      }
+
+      // ---------- Full-Panel Image Lightbox ----------
+      Rectangle {
+        id: imageLightboxOverlay
+        anchors.fill: parent
+        z: 100
+        visible: root.lightboxOpen
+        radius: card.radius
+        color: Qt.rgba(0, 0, 0, 0.84)
+
+        MouseArea {
+          anchors.fill: parent
+          onClicked: root.closeLightbox()
+        }
+
+        Image {
+          id: lightboxImage
+          anchors.centerIn: parent
+          width: Math.min(parent.width - Style.space(48), implicitWidth > 0 ? implicitWidth : parent.width - Style.space(48))
+          height: Math.min(parent.height - Style.space(72), implicitHeight > 0 ? implicitHeight : parent.height - Style.space(72))
+          source: root.lightboxImageUrl
+          fillMode: Image.PreserveAspectFit
+          asynchronous: true
+          cache: false
+
+          MouseArea {
+            anchors.fill: parent
+            onClicked: function(mouse) { mouse.accepted = true }
+          }
+        }
+
+        PanelActionButton {
+          id: lightboxCloseButton
+          anchors.top: parent.top
+          anchors.topMargin: Style.space(12)
+          anchors.right: parent.right
+          anchors.rightMargin: Style.space(12)
+          size: Style.space(28)
+          iconText: "×"
+          tooltipText: "Close preview (Esc)"
+          foreground: "#ffffff"
+          hoverColor: root.accent
+          bordered: true
+          fontFamily: Style.font.family
+          fontSize: Style.font.body
+          onClicked: root.closeLightbox()
+        }
+
+        Text {
+          anchors.bottom: parent.bottom
+          anchors.bottomMargin: Style.space(12)
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: "Click outside or press Esc to close"
+          color: Qt.rgba(1, 1, 1, 0.72)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
         }
