@@ -11,6 +11,8 @@ type BridgeCommand =
   | {type: "send"; text?: string; itemId?: string; executionId?: string; attachmentIds?: string[]}
   | {type: "retry"; itemId?: string; executionId?: string}
   | {type: "stageImageFiles"; paths?: string[]; existingCount?: number}
+  | {type: "pasteClipboardImage"; existingCount?: number}
+  | {type: "copyImageToClipboard"; attachmentId?: string; conversationId?: string}
   | {type: "discardStagedImage"; attachmentId?: string}
   | {type: "newChat"}
   | {type: "selectModel"; model?: string}
@@ -210,6 +212,28 @@ async function handle(command: BridgeCommand): Promise<void> {
       type: "imagesStaged",
       attachments: result.accepted,
       ...(result.notice ? {notice: result.notice} : {}),
+    });
+    return;
+  }
+  if (command.type === "pasteClipboardImage") {
+    const existingCount = typeof command.existingCount === "number" ? command.existingCount : 0;
+    const result = await client.pasteClipboardImage(existingCount);
+    emit({
+      type: "clipboardPasteResult",
+      hasImage: result.hasImage,
+      attachments: result.accepted,
+      ...(result.notice ? {notice: result.notice} : {}),
+    });
+    return;
+  }
+  if (command.type === "copyImageToClipboard") {
+    const attachmentId = String(command.attachmentId || "").trim();
+    const conversationId = command.conversationId ? String(command.conversationId) : undefined;
+    const result = await client.copyImageToClipboard(attachmentId, conversationId);
+    emit({
+      type: "imageCopied",
+      copied: result.copied,
+      notice: result.notice,
     });
     return;
   }

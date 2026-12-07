@@ -11,7 +11,7 @@ const composerHandler = composer.match(/Keys\.priority: Keys\.BeforeItem\s+Keys\
 assert.ok(composerHandler, "composer key handler exists");
 
 const Qt = {
-  Key_N: 78, Key_W: 87, Key_K: 75, Key_Escape: 27, Key_Comma: 44, Key_Return: 13,
+  Key_N: 78, Key_W: 87, Key_K: 75, Key_V: 86, Key_Escape: 27, Key_Comma: 44, Key_Return: 13,
   Key_Enter: 16777221, Key_PageUp: 16777238, Key_PageDown: 16777239,
   Key_Up: 16777235, Key_Down: 16777237, Key_Backspace: 16777219, Key_Delete: 16777223,
   ControlModifier: 0x04000000, MetaModifier: 0x10000000,
@@ -523,4 +523,137 @@ test("Panel sendMessage supports image-only messages and passes attachmentIds to
   assert.deepEqual(Array.from(sentCommands[0]?.attachmentIds as string[]), ["att-1"]);
   assert.deepEqual(Array.from(root.stagedAttachments as unknown[]), []);
   assert.equal(appended.length, 1);
+});
+
+test("focused composer Ctrl+V triggers clipboard image paste and handleBackendLine falls back to prompt.paste() when no image", () => {
+  let pasteCalls = 0;
+  const event = {key: Qt.Key_V, modifiers: Qt.ControlModifier, accepted: false};
+  runInNewContext(composerHandler!, {
+    Qt,
+    event,
+    root: {
+      pasteFromClipboard() { pasteCalls++; },
+    },
+  });
+  assert.equal(pasteCalls, 1);
+  assert.equal(event.accepted, true);
+
+  // Verify handleBackendLine clipboardPasteResult:
+  // 1) hasImage: false -> calls prompt.paste() and surfaces any notice
+  // 2) hasImage: true -> stages attachments without calling prompt.paste()
+  const handleBody = panel.match(/function handleBackendLine\(line\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(handleBody, "handleBackendLine() exists");
+
+  const runPasteEvent = (payload: Record<string, unknown>) => {
+    let textPasteCount = 0;
+    const root: Record<string, unknown> = {
+      stagedAttachments: [],
+      notice: "Ready",
+    };
+    runInNewContext(`(function() {${handleBody!}})()`, {
+      line: JSON.stringify(payload),
+      root,
+      prompt: {paste() { textPasteCount++; }},
+    });
+    return {textPasteCount, root};
+  };
+
+  const textFallback = runPasteEvent({
+    type: "clipboardPasteResult",
+    hasImage: false,
+    attachments: [],
+    notice: "wl-clipboard is not installed.",
+  });
+  assert.equal(textFallback.textPasteCount, 1);
+  assert.equal(textFallback.root.notice, "wl-clipboard is not installed.");
+
+  const imagePaste = runPasteEvent({
+    type: "clipboardPasteResult",
+    hasImage: true,
+    attachments: [{id: "att-clip-1", previewUrl: "data:image/png;base64,AAA"}],
+  });
+  assert.equal(imagePaste.textPasteCount, 0);
+  assert.equal((imagePaste.root.stagedAttachments as unknown[]).length, 1);
+});
+
+test("Esc closes image lightbox at highest priority before errorDetailsPopup, modelPopup, Settings/History, Stop, and hide", () => {
+  const cardIdx = panel.indexOf("id: card");
+  assert.ok(cardIdx !== -1, "card exists in Panel.qml");
+  const cardHandler = panel.slice(cardIdx).match(/Keys\.onPressed: function\(event\) \{([\s\S]*?)\n      \}/)?.[1];
+  assert.ok(cardHandler, "card key handler exists");
+
+  for (const [name, handler] of [
+    ["composer", composerHandler!],
+    ["card", cardHandler!],
+  ] as const) {
+    const actions: string[] = [];
+    const event = {key: Qt.Key_Escape, modifiers: 0, accepted: false};
+    runInNewContext(handler, {
+      Qt,
+      event,
+      errorDetailsPopup: {opened: true, close() { actions.push("closeErrorDetailsPopup"); }},
+      modelPopup: {opened: true, close() { actions.push("closeModelPopup"); }},
+      root: {
+        lightboxOpen: true,
+        settingsOpen: true,
+        historyOpen: true,
+        thinking: true,
+        closeLightbox() { actions.push("closeLightbox"); },
+        closeSettings() { actions.push("closeSettings"); },
+        closeHistory() { actions.push("closeHistory"); },
+        interrupt() { actions.push("interrupt"); },
+        dismiss() { actions.push("dismiss"); },
+      },
+    });
+    assert.deepEqual(actions, ["closeLightbox"], `${name} Esc must close lightbox first`);
+    assert.equal(event.accepted, true);
+  }
+});
+
+test("copyMessage uses copyImageToClipboard for image-only user messages and copyToClipboard for text messages", () => {
+  const copyMsgBody = panel.match(/function copyMessage\(body, attachmentsJson\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(copyMsgBody, "copyMessage() exists");
+
+  const sent: Array<Record<string, unknown>> = [];
+  const copiedText: Array<{value: string; label: string}> = [];
+  const makeRoot = () => ({
+    activeConversationId: "conv-42",
+    parseAttachmentsJson(raw: string) {
+      try {
+        const parsed = JSON.parse(raw || "[]");
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    },
+    sendCommand(cmd: Record<string, unknown>) { sent.push({...cmd}); },
+    copyToClipboard(value: string, label: string) { copiedText.push({value, label}); },
+  });
+
+  // Image-only user message -> bridge copyImageToClipboard
+  runInNewContext(`(function() {${copyMsgBody!}})()`, {
+    body: "",
+    attachmentsJson: JSON.stringify([{id: "att-99", mediaType: "image/png"}]),
+    root: makeRoot(),
+  });
+  assert.deepEqual(sent, [{type: "copyImageToClipboard", attachmentId: "att-99", conversationId: "conv-42"}]);
+  assert.deepEqual(copiedText, []);
+
+  // Text message -> normal copyToClipboard
+  sent.length = 0;
+  runInNewContext(`(function() {${copyMsgBody!}})()`, {
+    body: "Hello world",
+    attachmentsJson: JSON.stringify([{id: "att-99", mediaType: "image/png"}]),
+    root: makeRoot(),
+  });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(copiedText, [{value: "Hello world", label: "Message"}]);
+});
+
+test("Panel.qml includes DropArea overlay, 88x88 Transcript thumbnails with placeholder, and full-Panel lightbox", () => {
+  assert.match(panel, /DropArea\s*\{/);
+  assert.match(panel, /Drop images to attach/);
+  assert.match(panel, /Style\.space\(88\)/);
+  assert.match(panel, /Image unavailable/);
+  assert.match(panel, /id:\s*imageLightboxOverlay/);
 });

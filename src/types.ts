@@ -15,6 +15,7 @@ export interface ImageAttachment {
   height: number;
   byteSize: number;
   fileName: string;
+  previewUrl?: string;
 }
 
 export interface DraftImageAttachment extends ImageAttachment {

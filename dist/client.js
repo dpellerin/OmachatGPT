@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { clearAllConversations, conversationTitle, countExpiredConversations, countSavedConversations, DEFAULT_RETENTION, deleteConversation as deleteStoredConversation, derivedTitle, historyEntryFromConversation, isValidRetention, loadAttachmentData, loadConversation as loadStoredConversation, loadConversations as loadStoredConversations, loadState, pruneExpiredConversations, saveActiveConversation, saveAttachment, saveBlankActiveState, setActiveConversation, } from "./state.js";
+import { pathToFileURL } from "node:url";
+import { attachmentFilePath, clearAllConversations, conversationTitle, countExpiredConversations, countSavedConversations, DEFAULT_RETENTION, deleteConversation as deleteStoredConversation, derivedTitle, historyEntryFromConversation, isValidRetention, loadAttachmentData, loadConversation as loadStoredConversation, loadConversations as loadStoredConversations, loadState, pruneExpiredConversations, saveActiveConversation, saveAttachment, saveBlankActiveState, setActiveConversation, } from "./state.js";
 import { isRetentionShorter, searchConversations } from "./history.js";
-import { ImageAttachmentLimits, normalizeImageBatch, } from "./images.js";
+import { ClipboardUnavailableError, ImageAttachmentLimits, ImageMagickUnavailableError, ImageNormalizationError, normalizeImageBatch, normalizeImageBuffer, readClipboardImages, writeImageToClipboard, } from "./images.js";
 import { DEFAULT_OPENROUTER_MODELS, loadOpenRouterConfig, saveOpenRouterConfig, streamOpenRouterTurn, } from "./openrouter.js";
 import { DEFAULT_SHORTCUT, loadShortcutConfig, saveShortcutConfig, } from "./shortcut.js";
 import { normalizeAssistantText, StreamingCitationResolver, StreamingLinkResolver, } from "./render.js";
@@ -339,10 +340,26 @@ export class ChatClient extends EventEmitter {
             this.mutationPending = false;
         }
     }
+    hydrateVisibleMessage(message) {
+        const { reasoning: _reasoning, ...visible } = message;
+        if (!visible.attachments?.length || !this.conversationId) {
+            return visible;
+        }
+        return {
+            ...visible,
+            attachments: visible.attachments.map((att) => {
+                const filePath = attachmentFilePath(this.conversationId, att, this.options.statePath);
+                return {
+                    ...att,
+                    previewUrl: filePath ? pathToFileURL(filePath).href : "",
+                };
+            }),
+        };
+    }
     readyState(resumed = true) {
         return {
             conversationId: this.conversationId,
-            messages: this.messages.map(({ reasoning: _reasoning, ...visible }) => visible),
+            messages: this.messages.map((message) => this.hydrateVisibleMessage(message)),
             resumed,
             model: this.model,
             retention: this.retention,
@@ -371,24 +388,118 @@ export class ChatClient extends EventEmitter {
         void this.runOpenRouterTurn(execution);
         return execution;
     }
+    stageDraftPreview(draft) {
+        this.stagedAttachments.set(draft.id, draft);
+        return {
+            id: draft.id,
+            mediaType: draft.mediaType,
+            width: draft.width,
+            height: draft.height,
+            byteSize: draft.byteSize,
+            fileName: draft.fileName,
+            previewUrl: `data:${draft.mediaType};base64,${draft.data.toString("base64")}`,
+        };
+    }
     async stageImageFiles(filePaths, existingCount = 0) {
-        const batch = await normalizeImageBatch(filePaths, existingCount, {
-            runner: this.options.magickRunner,
-        });
-        const accepted = [];
-        for (const draft of batch.accepted) {
-            this.stagedAttachments.set(draft.id, draft);
-            accepted.push({
-                id: draft.id,
-                mediaType: draft.mediaType,
-                width: draft.width,
-                height: draft.height,
-                byteSize: draft.byteSize,
-                fileName: draft.fileName,
-                previewUrl: `data:${draft.mediaType};base64,${draft.data.toString("base64")}`,
+        let batch;
+        try {
+            batch = await normalizeImageBatch(filePaths, existingCount, {
+                runner: this.options.magickRunner,
             });
         }
+        catch (error) {
+            if (error instanceof ImageMagickUnavailableError) {
+                return { accepted: [], notice: error.message };
+            }
+            throw error;
+        }
+        const accepted = batch.accepted.map((draft) => this.stageDraftPreview(draft));
         return { accepted, notice: batch.notice };
+    }
+    async pasteClipboardImage(existingCount = 0) {
+        let clipboard;
+        try {
+            clipboard = await readClipboardImages({ clipboardRunner: this.options.clipboardRunner });
+        }
+        catch (error) {
+            if (error instanceof ClipboardUnavailableError) {
+                return { hasImage: false, accepted: [], notice: error.message };
+            }
+            return { hasImage: false, accepted: [], notice: null };
+        }
+        if (clipboard.kind === "none") {
+            return { hasImage: false, accepted: [], notice: null };
+        }
+        if (clipboard.kind === "filePaths") {
+            const staged = await this.stageImageFiles(clipboard.filePaths, existingCount);
+            return { hasImage: true, accepted: staged.accepted, notice: staged.notice };
+        }
+        if (existingCount >= ImageAttachmentLimits.maxAttachmentsPerMessage) {
+            return {
+                hasImage: true,
+                accepted: [],
+                notice: `Skipped 1 over max ${ImageAttachmentLimits.maxAttachmentsPerMessage} per message.`,
+            };
+        }
+        try {
+            const draft = await normalizeImageBuffer(clipboard.data, {
+                mediaType: clipboard.mediaType,
+                runner: this.options.magickRunner,
+            });
+            return { hasImage: true, accepted: [this.stageDraftPreview(draft)], notice: null };
+        }
+        catch (error) {
+            if (error instanceof ImageMagickUnavailableError) {
+                return { hasImage: true, accepted: [], notice: error.message };
+            }
+            if (error instanceof ImageNormalizationError && error.code === "exceedsByteSizeLimit") {
+                return { hasImage: true, accepted: [], notice: "Skipped 1 over 5 MB." };
+            }
+            return { hasImage: true, accepted: [], notice: "Skipped 1 unreadable image." };
+        }
+    }
+    async copyImageToClipboard(attachmentId, conversationId) {
+        const id = String(attachmentId || "").trim();
+        if (!id) {
+            return { copied: false, notice: "Image file is unavailable." };
+        }
+        let data = null;
+        let mediaType = "image/png";
+        const staged = this.stagedAttachments.get(id);
+        if (staged) {
+            data = staged.data;
+            mediaType = staged.mediaType;
+        }
+        else {
+            const convId = conversationId || this.conversationId;
+            if (convId) {
+                let matched;
+                for (const msg of this.messages) {
+                    matched = msg.attachments?.find((att) => att.id === id);
+                    if (matched)
+                        break;
+                }
+                if (matched) {
+                    mediaType = matched.mediaType;
+                    data = await loadAttachmentData(convId, matched, this.options.statePath);
+                }
+            }
+        }
+        if (!data || data.length === 0) {
+            return { copied: false, notice: "Image file is unavailable." };
+        }
+        try {
+            await writeImageToClipboard(data, mediaType, {
+                clipboardRunner: this.options.clipboardRunner,
+            });
+            return { copied: true, notice: "Image copied" };
+        }
+        catch (error) {
+            if (error instanceof ClipboardUnavailableError) {
+                return { copied: false, notice: error.message };
+            }
+            return { copied: false, notice: "Could not copy image to clipboard." };
+        }
     }
     discardStagedImage(attachmentId) {
         this.stagedAttachments.delete(attachmentId);

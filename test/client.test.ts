@@ -1206,3 +1206,201 @@ test("vision-unsupported HTTP 400 error allows switching to a vision-capable mod
     delete process.env.OMACHATGPT_STATE_DIR;
   }
 });
+
+test("ChatClient.pasteClipboardImage stages raw PNG, text/uri-list files, and falls back for plain text", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-client-paste-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  const imgFile = join(stateDir, "dropped.png");
+  const badFile = join(stateDir, "readme.txt");
+  await writeFile(imgFile, Buffer.from("fake-png"));
+  await writeFile(badFile, Buffer.from("text"));
+
+  let clipboardMode: "png" | "uri" | "text" = "png";
+  const fakeClipboard = async (_command: "wl-paste" | "wl-copy", args: string[]) => {
+    if (args.includes("--list-types")) {
+      if (clipboardMode === "png") return Buffer.from("image/png\ntext/plain\n");
+      if (clipboardMode === "uri") return Buffer.from("text/uri-list\n");
+      return Buffer.from("text/plain;charset=utf-8\n");
+    }
+    if (args.includes("image/png")) {
+      return Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]);
+    }
+    if (args.includes("text/uri-list")) {
+      return Buffer.from(`file://${imgFile}\nfile://${badFile}\n`);
+    }
+    return Buffer.alloc(0);
+  };
+
+  const fakeMagick = async (args: string[]) => {
+    if (args[0] === "identify") return Buffer.from("320 240 False\n");
+    return Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x09, 0x08]);
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    magickRunner: fakeMagick,
+    clipboardRunner: fakeClipboard,
+  });
+
+  try {
+    await client.connect();
+
+    // 1. Raw PNG on clipboard
+    clipboardMode = "png";
+    const pngPaste = await client.pasteClipboardImage(0);
+    assert.equal(pngPaste.hasImage, true);
+    assert.equal(pngPaste.accepted.length, 1);
+    assert.equal(pngPaste.accepted[0]?.mediaType, "image/png");
+    assert.ok(pngPaste.accepted[0]?.previewUrl.startsWith("data:image/png;base64,"));
+    assert.equal(pngPaste.notice, null);
+
+    // 2. text/uri-list with one valid image + one unsupported file
+    clipboardMode = "uri";
+    const uriPaste = await client.pasteClipboardImage(1);
+    assert.equal(uriPaste.hasImage, true);
+    assert.equal(uriPaste.accepted.length, 1);
+    assert.equal(uriPaste.notice, "Skipped 1 unsupported file.");
+
+    // 3. Plain text on clipboard -> hasImage: false so Composer falls through to normal text paste
+    clipboardMode = "text";
+    const textPaste = await client.pasteClipboardImage(0);
+    assert.equal(textPaste.hasImage, false);
+    assert.deepEqual(textPaste.accepted, []);
+    assert.equal(textPaste.notice, null);
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("ChatClient.copyImageToClipboard copies saved attachment via wl-copy and readyState hydrates file previewUrl", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-client-copyimg-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  const imgFile = join(stateDir, "chart.png");
+  await writeFile(imgFile, Buffer.from("fake-png"));
+  const encodedBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xde, 0xad, 0xbe, 0xef]);
+
+  const copiedCalls: Array<{command: string; args: string[]; stdin?: Buffer}> = [];
+  const fakeClipboard = async (command: "wl-paste" | "wl-copy", args: string[], stdin?: Buffer) => {
+    copiedCalls.push({command, args, stdin});
+    return Buffer.alloc(0);
+  };
+  const fakeMagick = async (args: string[]) => {
+    if (args[0] === "identify") return Buffer.from("400 300 False\n");
+    return encodedBytes;
+  };
+  const fakeFetch: typeof fetch = async () =>
+    sseResponse([{choices: [{delta: {content: "Looks good."}}]}]);
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+    magickRunner: fakeMagick,
+    clipboardRunner: fakeClipboard,
+  });
+
+  try {
+    await client.connect();
+    const staged = await client.stageImageFiles([imgFile], 0);
+    const attachmentId = staged.accepted[0]!.id;
+    let conversationId = "";
+    client.once("conversation", (id: string) => {
+      conversationId = id;
+    });
+    const done = new Promise<void>((resolve) => client.once("done", resolve));
+    await client.send("", "u-copy-1", "exec-copy-1", [attachmentId]);
+    await done;
+
+    // Reopen conversation and verify readyState hydrates previewUrl as file:// URL
+    const reopened = await client.openConversation(conversationId);
+    const savedAtt = reopened.messages[0]?.attachments?.[0];
+    assert.ok(savedAtt);
+    assert.ok(savedAtt.previewUrl?.startsWith("file://"));
+    assert.ok(savedAtt.previewUrl?.endsWith(savedAtt.fileName));
+
+    // Copy saved image to Wayland clipboard
+    const copyRes = await client.copyImageToClipboard(attachmentId);
+    assert.equal(copyRes.copied, true);
+    assert.equal(copyRes.notice, "Image copied");
+    assert.equal(copiedCalls.length, 1);
+    assert.equal(copiedCalls[0]?.command, "wl-copy");
+    assert.deepEqual(copiedCalls[0]?.args, ["--type", "image/png"]);
+    assert.deepEqual(copiedCalls[0]?.stdin, encodedBytes);
+
+    // Missing attachment returns non-blocking unavailable notice
+    const missingRes = await client.copyImageToClipboard("nonexistent-att");
+    assert.equal(missingRes.copied, false);
+    assert.match(missingRes.notice, /unavailable/i);
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("Missing magick or wl-clipboard degrades gracefully with non-blocking notices while text chat works", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-client-missing-bins-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  const imgFile = join(stateDir, "photo.png");
+  await writeFile(imgFile, Buffer.from("fake-png"));
+
+  const enoentMagick = async () => {
+    const err = new Error("spawn magick ENOENT") as NodeJS.ErrnoException;
+    err.code = "ENOENT";
+    throw err;
+  };
+  const enoentClipboard = async (command: "wl-paste" | "wl-copy") => {
+    const err = new Error(`spawn ${command} ENOENT`) as NodeJS.ErrnoException;
+    err.code = "ENOENT";
+    throw err;
+  };
+  const fakeFetch: typeof fetch = async () =>
+    sseResponse([{choices: [{delta: {content: "Text chat still works!"}}]}]);
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+    magickRunner: enoentMagick,
+    clipboardRunner: enoentClipboard,
+  });
+
+  try {
+    await client.connect();
+
+    // 1. Missing magick on stageImageFiles returns empty accepted + notice (does not throw)
+    const staged = await client.stageImageFiles([imgFile], 0);
+    assert.deepEqual(staged.accepted, []);
+    assert.match(staged.notice || "", /imagemagick|magick/i);
+
+    // 2. Missing wl-paste on pasteClipboardImage falls back cleanly with notice
+    const pasted = await client.pasteClipboardImage(0);
+    assert.equal(pasted.hasImage, false);
+    assert.deepEqual(pasted.accepted, []);
+    assert.match(pasted.notice || "", /wl-clipboard/i);
+
+    // 3. Text chat continues working unaffected
+    const replies: string[] = [];
+    client.on("message", (_id: string, text: string) => replies.push(text));
+    const done = new Promise<void>((resolve) => client.once("done", resolve));
+    await client.send("Hello without images", "u-text-1", "exec-text-1");
+    await done;
+    assert.equal(replies.at(-1), "Text chat still works!");
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});

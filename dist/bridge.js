@@ -192,6 +192,28 @@ async function handle(command) {
         });
         return;
     }
+    if (command.type === "pasteClipboardImage") {
+        const existingCount = typeof command.existingCount === "number" ? command.existingCount : 0;
+        const result = await client.pasteClipboardImage(existingCount);
+        emit({
+            type: "clipboardPasteResult",
+            hasImage: result.hasImage,
+            attachments: result.accepted,
+            ...(result.notice ? { notice: result.notice } : {}),
+        });
+        return;
+    }
+    if (command.type === "copyImageToClipboard") {
+        const attachmentId = String(command.attachmentId || "").trim();
+        const conversationId = command.conversationId ? String(command.conversationId) : undefined;
+        const result = await client.copyImageToClipboard(attachmentId, conversationId);
+        emit({
+            type: "imageCopied",
+            copied: result.copied,
+            notice: result.notice,
+        });
+        return;
+    }
     if (command.type === "discardStagedImage") {
         const id = String(command.attachmentId || "").trim();
         if (id)

@@ -1,7 +1,9 @@
-import {execFile} from "node:child_process";
+import {execFile, spawn} from "node:child_process";
 import {randomUUID} from "node:crypto";
-import {stat} from "node:fs/promises";
-import {extname} from "node:path";
+import {chmod, mkdtemp, rm, stat, writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {extname, join} from "node:path";
+import {fileURLToPath} from "node:url";
 import type {DraftImageAttachment} from "./types.js";
 
 export const ImageAttachmentLimits = {
@@ -48,7 +50,50 @@ export class ImageMagickUnavailableError extends Error {
   }
 }
 
+export class ClipboardUnavailableError extends Error {
+  constructor(
+    message = "wl-clipboard (wl-paste / wl-copy) is not installed. Install wl-clipboard to paste or copy images.",
+  ) {
+    super(message);
+    this.name = "ClipboardUnavailableError";
+  }
+}
+
 export type MagickRunner = (args: string[]) => Promise<Buffer>;
+
+export type ClipboardRunner = (
+  command: "wl-paste" | "wl-copy",
+  args: string[],
+  stdin?: Buffer,
+) => Promise<Buffer>;
+
+export type ClipboardImageReadResult =
+  | {kind: "none"}
+  | {kind: "filePaths"; filePaths: string[]}
+  | {kind: "imageData"; mediaType: string; data: Buffer};
+
+const PREFERRED_CLIPBOARD_IMAGE_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+  "image/gif",
+  "image/bmp",
+  "image/tiff",
+] as const;
+
+const MIME_TO_EXTENSION: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/heic": "heic",
+  "image/heif": "heif",
+  "image/gif": "gif",
+  "image/bmp": "bmp",
+  "image/tiff": "tiff",
+};
 
 export interface NormalizeImageOptions {
   id?: string;
@@ -356,4 +401,164 @@ export async function normalizeImageBatch(
       skippedOverLimit,
     }),
   };
+}
+
+export function defaultClipboardRunner(
+  command: "wl-paste" | "wl-copy",
+  args: string[],
+  stdin?: Buffer,
+): Promise<Buffer> {
+  if (command === "wl-copy") {
+    return new Promise((resolve, reject) => {
+      const child = spawn("wl-copy", args, {
+        stdio: ["pipe", "ignore", "ignore"],
+      });
+      let settled = false;
+      child.on("error", (error) => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      });
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        if (code === 0) {
+          resolve(Buffer.alloc(0));
+        } else {
+          reject(new Error(`wl-copy exited with code ${code ?? "unknown"}`));
+        }
+      });
+      child.stdin.on("error", () => undefined);
+      if (stdin && stdin.length > 0) {
+        child.stdin.end(stdin);
+      } else {
+        child.stdin.end();
+      }
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    execFile(
+      "wl-paste",
+      args,
+      {encoding: "buffer", maxBuffer: 64 * 1024 * 1024},
+      (error, stdout) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout));
+      },
+    );
+  });
+}
+
+async function runClipboard(
+  runner: ClipboardRunner,
+  command: "wl-paste" | "wl-copy",
+  args: string[],
+  stdin?: Buffer,
+): Promise<Buffer> {
+  try {
+    return await runner(command, args, stdin);
+  } catch (error) {
+    if (isEnoent(error)) {
+      throw new ClipboardUnavailableError();
+    }
+    throw error;
+  }
+}
+
+export function parseFileUriList(raw: string): string[] {
+  const paths: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (!trimmed.startsWith("file://")) continue;
+    try {
+      paths.push(fileURLToPath(trimmed));
+    } catch {
+      // Ignore malformed file URIs
+    }
+  }
+  return paths;
+}
+
+export async function readClipboardImages(
+  options: {clipboardRunner?: ClipboardRunner} = {},
+): Promise<ClipboardImageReadResult> {
+  const runner = options.clipboardRunner ?? defaultClipboardRunner;
+
+  let typesRaw: Buffer;
+  try {
+    typesRaw = await runClipboard(runner, "wl-paste", ["--list-types"]);
+  } catch (error) {
+    if (error instanceof ClipboardUnavailableError) throw error;
+    return {kind: "none"};
+  }
+
+  const available = new Set(
+    typesRaw
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map((line) => line.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  if (available.size === 0) return {kind: "none"};
+
+  if (available.has("text/uri-list")) {
+    try {
+      const uriRaw = await runClipboard(runner, "wl-paste", ["--no-newline", "--type", "text/uri-list"]);
+      const filePaths = parseFileUriList(uriRaw.toString("utf8"));
+      if (filePaths.some((p) => isSupportedImageFile(p))) {
+        return {kind: "filePaths", filePaths};
+      }
+    } catch (error) {
+      if (error instanceof ClipboardUnavailableError) throw error;
+    }
+  }
+
+  for (const mimeType of PREFERRED_CLIPBOARD_IMAGE_MIME_TYPES) {
+    if (!available.has(mimeType)) continue;
+    try {
+      const data = await runClipboard(runner, "wl-paste", ["--no-newline", "--type", mimeType]);
+      if (data.length > 0) {
+        return {kind: "imageData", mediaType: mimeType, data};
+      }
+    } catch (error) {
+      if (error instanceof ClipboardUnavailableError) throw error;
+    }
+  }
+
+  return {kind: "none"};
+}
+
+export async function writeImageToClipboard(
+  data: Buffer,
+  mediaType: string,
+  options: {clipboardRunner?: ClipboardRunner} = {},
+): Promise<void> {
+  const runner = options.clipboardRunner ?? defaultClipboardRunner;
+  await runClipboard(runner, "wl-copy", ["--type", mediaType], data);
+}
+
+export async function normalizeImageBuffer(
+  data: Buffer,
+  options: NormalizeImageOptions & {mediaType?: string} = {},
+): Promise<DraftImageAttachment> {
+  if (!data || data.length === 0) {
+    throw new ImageNormalizationError("unreadableOrCorrupt");
+  }
+  const normalizedMime = (options.mediaType || "image/png").toLowerCase();
+  const ext = MIME_TO_EXTENSION[normalizedMime] ?? "png";
+  const dir = await mkdtemp(join(tmpdir(), "omachatgpt-clip-"));
+  await chmod(dir, 0o700).catch(() => undefined);
+  const tempPath = join(dir, `clipboard.${ext}`);
+  try {
+    await writeFile(tempPath, data, {mode: 0o600});
+    await chmod(tempPath, 0o600).catch(() => undefined);
+    return await normalizeImageFile(tempPath, options);
+  } finally {
+    await rm(dir, {recursive: true, force: true}).catch(() => undefined);
+  }
 }

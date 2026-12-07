@@ -6,12 +6,17 @@ import {join} from "node:path";
 import test from "node:test";
 import {promisify} from "node:util";
 import {
+  ClipboardUnavailableError,
   ImageAttachmentLimits,
   ImageMagickUnavailableError,
   ImageNormalizationError,
   isSupportedImageFile,
   normalizeImageBatch,
+  normalizeImageBuffer,
   normalizeImageFile,
+  readClipboardImages,
+  writeImageToClipboard,
+  type ClipboardRunner,
   type MagickRunner,
 } from "../src/images.js";
 
@@ -286,4 +291,131 @@ test("real-magick smoke test: resizes >1536 px, preserves alpha PNG, encodes opa
   assert.equal(normGif.width, 200);
   assert.equal(normGif.height, 100);
   assert.ok(normGif.mediaType === "image/jpeg" || normGif.mediaType === "image/png");
+});
+
+test("readClipboardImages extracts raw image MIME data in priority order via wl-paste", async () => {
+  const calls: Array<{command: string; args: string[]}> = [];
+  const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const clipboardRunner: ClipboardRunner = async (command, args) => {
+    calls.push({command, args});
+    if (args.includes("--list-types")) {
+      return Buffer.from("text/plain\nimage/jpeg\nimage/png\n");
+    }
+    if (args.includes("image/png")) {
+      return fakePng;
+    }
+    return Buffer.alloc(0);
+  };
+
+  const result = await readClipboardImages({clipboardRunner});
+  assert.equal(result.kind, "imageData");
+  if (result.kind === "imageData") {
+    assert.equal(result.mediaType, "image/png");
+    assert.deepEqual(result.data, fakePng);
+  }
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.command, "wl-paste");
+  assert.deepEqual(calls[0]?.args, ["--list-types"]);
+  assert.deepEqual(calls[1]?.args, ["--no-newline", "--type", "image/png"]);
+});
+
+test("readClipboardImages extracts image file paths from text/uri-list and falls back to none for non-image URIs or plain text", async () => {
+  // 1. text/uri-list with image + non-image file
+  const uriRunner: ClipboardRunner = async (_command, args) => {
+    if (args.includes("--list-types")) {
+      return Buffer.from("text/uri-list\ntext/plain\n");
+    }
+    if (args.includes("text/uri-list")) {
+      return Buffer.from("# comment\nfile:///tmp/my%20photo.png\nfile:///tmp/notes.txt\n");
+    }
+    return Buffer.alloc(0);
+  };
+
+  const uriResult = await readClipboardImages({clipboardRunner: uriRunner});
+  assert.deepEqual(uriResult, {
+    kind: "filePaths",
+    filePaths: ["/tmp/my photo.png", "/tmp/notes.txt"],
+  });
+
+  // 2. text/uri-list with ONLY non-image files -> none (so Ctrl+V falls back to text paste)
+  const nonImageUriRunner: ClipboardRunner = async (_command, args) => {
+    if (args.includes("--list-types")) {
+      return Buffer.from("text/uri-list\ntext/plain\n");
+    }
+    if (args.includes("text/uri-list")) {
+      return Buffer.from("file:///tmp/notes.txt\nfile:///tmp/report.pdf\n");
+    }
+    return Buffer.alloc(0);
+  };
+  assert.deepEqual(await readClipboardImages({clipboardRunner: nonImageUriRunner}), {kind: "none"});
+
+  // 3. Plain text only -> none
+  const textOnlyRunner: ClipboardRunner = async () => Buffer.from("text/plain;charset=utf-8\nUTF8_STRING\n");
+  assert.deepEqual(await readClipboardImages({clipboardRunner: textOnlyRunner}), {kind: "none"});
+
+  // 4. Empty clipboard (wl-paste exits non-zero without ENOENT) -> none
+  const emptyRunner: ClipboardRunner = async () => {
+    const err = new Error("Nothing is copied") as NodeJS.ErrnoException;
+    err.code = "1";
+    throw err;
+  };
+  assert.deepEqual(await readClipboardImages({clipboardRunner: emptyRunner}), {kind: "none"});
+});
+
+test("readClipboardImages and writeImageToClipboard throw ClipboardUnavailableError on ENOENT", async () => {
+  const enoentRunner: ClipboardRunner = async (command) => {
+    const err = new Error(`spawn ${command} ENOENT`) as NodeJS.ErrnoException;
+    err.code = "ENOENT";
+    throw err;
+  };
+
+  await assert.rejects(
+    readClipboardImages({clipboardRunner: enoentRunner}),
+    (error: unknown) =>
+      error instanceof ClipboardUnavailableError && /wl-clipboard|wl-paste|wl-copy/i.test(error.message),
+  );
+
+  await assert.rejects(
+    writeImageToClipboard(Buffer.from("png"), "image/png", {clipboardRunner: enoentRunner}),
+    (error: unknown) =>
+      error instanceof ClipboardUnavailableError && /wl-clipboard|wl-paste|wl-copy/i.test(error.message),
+  );
+});
+
+test("writeImageToClipboard sends bytes and MIME type to wl-copy", async () => {
+  const calls: Array<{command: string; args: string[]; stdin?: Buffer}> = [];
+  const clipboardRunner: ClipboardRunner = async (command, args, stdin) => {
+    calls.push({command, args, stdin});
+    return Buffer.alloc(0);
+  };
+
+  const payload = Buffer.from([1, 2, 3, 4]);
+  await writeImageToClipboard(payload, "image/jpeg", {clipboardRunner});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.command, "wl-copy");
+  assert.deepEqual(calls[0]?.args, ["--type", "image/jpeg"]);
+  assert.deepEqual(calls[0]?.stdin, payload);
+});
+
+test("normalizeImageBuffer normalizes raw clipboard image bytes via magickRunner", async () => {
+  const calls: string[][] = [];
+  const runner: MagickRunner = async (args) => {
+    calls.push(args);
+    if (args[0] === "identify") {
+      return Buffer.from("640 480 False\n");
+    }
+    return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  };
+
+  const result = await normalizeImageBuffer(Buffer.from("raw-png-bytes"), {
+    mediaType: "image/png",
+    runner,
+    id: "clip-1",
+  });
+  assert.equal(result.id, "clip-1");
+  assert.equal(result.mediaType, "image/png");
+  assert.equal(result.width, 640);
+  assert.equal(result.height, 480);
+  assert.equal(result.fileName, "clip-1.png");
+  assert.equal(calls.length, 2);
 });
