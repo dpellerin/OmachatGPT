@@ -43,6 +43,12 @@ BarWidget {
       icon: "󰒓",
       label: "Settings…",
       shortcut: "Ctrl+,"
+    },
+    {
+      action: "help",
+      icon: "󰋖",
+      label: "Help",
+      shortcut: "?"
     }
   ]
 
@@ -103,6 +109,8 @@ BarWidget {
       root.summonWithPayload({ action: "history" })
     } else if (action === "settings") {
       root.summonWithPayload({ action: "settings" })
+    } else if (action === "help") {
+      root.summonWithPayload({ action: "help" })
     }
   }
 
@@ -153,6 +161,7 @@ BarWidget {
         else if (t === "n" || t === "N") root.triggerAction("newChat")
         else if (t === "h" || t === "H") root.triggerAction("history")
         else if (t === "s" || t === "S" || t === ",") root.triggerAction("settings")
+        else if (t === "?") root.triggerAction("help")
       }
 
       Column {

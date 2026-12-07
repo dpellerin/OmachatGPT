@@ -769,3 +769,80 @@ test("handleBackendLine only sets lastTurnFailed on turn errors (with executionI
   assert.equal(turnError.lastTurnFailed, true);
   assert.equal(turnError.notice, "OpenRouter timed out.");
 });
+
+test("Panel.qml does not render overflowing footer hints and exposes a dedicated Help view from BarWidget", () => {
+  assert.doesNotMatch(
+    panel,
+    /Enter send\s+·\s+Shift\+Enter newline/,
+    "main Panel must not render overflowing footer hints bar",
+  );
+  assert.match(panel, /property bool helpOpen:\s*false/, "Panel.qml defines helpOpen view state");
+  assert.match(panel, /id:\s*helpScroll/, "Panel.qml defines dedicated Help view");
+
+  const barWidget = readFileSync(new URL("../BarWidget.qml", import.meta.url), "utf8");
+  assert.match(barWidget, /action:\s*"help"/, "BarWidget menu exposes Help item");
+  assert.match(barWidget, /action:\s*"help"[\s\S]*?label:\s*"Help"/, "BarWidget Help item has Help label");
+
+  const triggerBody = barWidget.match(/function triggerAction\(action\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(triggerBody, "BarWidget triggerAction exists");
+  const payloads: Array<Record<string, unknown>> = [];
+  runInNewContext(`(function(action) {${triggerBody!}})("help")`, {
+    root: {
+      panelOpen: false,
+      close() {},
+      summonWithPayload(p: Record<string, unknown>) { payloads.push({...p}); },
+    },
+  });
+  assert.deepEqual(payloads, [{action: "help"}]);
+
+  const openBody = panel.match(/function open\(payloadJson\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(openBody, "open() exists");
+  const openActions: string[] = [];
+  const openRoot: Record<string, unknown> = {
+    opened: false,
+    warmReopens: 0,
+    connected: true,
+    thinking: false,
+    modelChangePending: false,
+    settingsOpen: false,
+    historyOpen: false,
+    helpOpen: false,
+    pendingDeleteEntry: null,
+    pendingOpenAction: "",
+    notice: "",
+    startBackend() {},
+    openHelp() { openRoot.helpOpen = true; openActions.push("openHelp"); },
+    openSettings() { openActions.push("openSettings"); },
+    openHistory() { openActions.push("openHistory"); },
+    newChat() { openActions.push("newChat"); },
+    focusActiveView() {},
+  };
+  runInNewContext(`(function(payloadJson) {${openBody!}})('{"action":"help"}')`, {
+    root: openRoot,
+    backend: {running: true},
+    warmShutdownTimer: {stop() {}},
+    modelPopup: {close() {}},
+    errorDetailsPopup: {close() {}},
+    conversationView: {restoreScrollAfterOpen() {}},
+    Qt: {callLater() {}},
+  });
+  assert.deepEqual(openActions, ["openHelp"]);
+});
+
+test("attachImageButton matches single-line composer height without conflicting Row bottom anchors", () => {
+  const composerAreaSrc = panel.slice(panel.indexOf("id: composerArea"), panel.indexOf("id: dropTargetOverlay"));
+  const attachBlock = composerAreaSrc.slice(
+    composerAreaSrc.indexOf("id: attachImageButton"),
+    composerAreaSrc.indexOf("id: composer"),
+  );
+  assert.doesNotMatch(
+    attachBlock,
+    /size:\s*Style\.spacing\.controlHeight\b/,
+    "attachImageButton must match single-line composer height rather than fixed Style.spacing.controlHeight",
+  );
+  assert.match(
+    composerAreaSrc,
+    /id:\s*composerRow[\s\S]*?(singleLineHeight|buttonSize)/,
+    "composerRow tracks single-line composer height for attachImageButton sizing",
+  );
+});

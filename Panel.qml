@@ -19,6 +19,7 @@ Item {
   property bool expectedStop: false
   property bool settingsOpen: false
   property bool historyOpen: false
+  property bool helpOpen: false
   property string activeConversationId: ""
   property var historyEntries: []
   property int selectedHistoryIndex: 0
@@ -140,8 +141,11 @@ Item {
     var action = String((payload && payload.action) || "")
     if (action === "settings") {
       root.openSettings()
+    } else if (action === "help") {
+      root.openHelp()
     } else if (action === "history") {
       root.settingsOpen = false
+      root.helpOpen = false
       modelPopup.close()
       if (root.connected && !root.thinking && !root.modelChangePending) {
         root.openHistory()
@@ -153,12 +157,14 @@ Item {
     } else if (action === "chat") {
       root.settingsOpen = false
       root.historyOpen = false
+      root.helpOpen = false
       root.pendingDeleteEntry = null
       modelPopup.close()
       errorDetailsPopup.close()
     } else if (action === "newChat") {
       root.settingsOpen = false
       root.historyOpen = false
+      root.helpOpen = false
       root.pendingDeleteEntry = null
       modelPopup.close()
       errorDetailsPopup.close()
@@ -185,6 +191,7 @@ Item {
     }
     root.opened = false
     root.historyOpen = false
+    root.helpOpen = false
     root.pendingDeleteEntry = null
     root.recordingShortcut = false
     root.dropTargetActive = false
@@ -210,15 +217,37 @@ Item {
   function focusActiveView() {
     if (!root.opened) return
     if (root.settingsOpen) keyField.forceActiveFocus()
+    else if (root.helpOpen) helpScroll.forceActiveFocus()
     else if (root.historyOpen) historySearchField.forceActiveFocus()
     else if (root.thinking || !prompt.enabled) card.forceActiveFocus()
     else prompt.forceActiveFocus()
+  }
+
+  function openHelp() {
+    modelPopup.close()
+    errorDetailsPopup.close()
+    root.settingsOpen = false
+    root.historyOpen = false
+    root.pendingDeleteEntry = null
+    root.helpOpen = true
+    Qt.callLater(function() {
+      root.focusActiveView()
+    })
+  }
+
+  function closeHelp() {
+    if (!root.helpOpen) return
+    root.helpOpen = false
+    Qt.callLater(function() {
+      root.focusActiveView()
+    })
   }
 
   function openSettings() {
     modelPopup.close()
     errorDetailsPopup.close()
     root.historyOpen = false
+    root.helpOpen = false
     root.pendingDeleteEntry = null
     root.settingsOpen = true
     root.settingsError = ""
@@ -424,6 +453,7 @@ Item {
     modelPopup.close()
     errorDetailsPopup.close()
     root.settingsOpen = false
+    root.helpOpen = false
     root.historyOpen = true
     root.pendingDeleteEntry = null
     root.historyQuery = ""
@@ -1526,6 +1556,7 @@ Item {
           else if (errorDetailsPopup.opened) errorDetailsPopup.close()
           else if (modelPopup.opened) modelPopup.close()
           else if (root.settingsOpen) root.closeSettings()
+          else if (root.helpOpen) root.closeHelp()
           else if (root.historyOpen) {
             if (root.pendingDeleteEntry) root.cancelDeleteHistoryConversation()
             else root.closeHistory()
@@ -1558,7 +1589,7 @@ Item {
       DropArea {
         id: panelDropArea
         anchors.fill: parent
-        enabled: root.connected && root.openRouterConfigured && !root.thinking && !root.modelChangePending && !root.settingsOpen && !root.historyOpen && !root.lightboxOpen
+        enabled: root.connected && root.openRouterConfigured && !root.thinking && !root.modelChangePending && !root.settingsOpen && !root.historyOpen && !root.helpOpen && !root.lightboxOpen
         onEntered: function(drag) {
           if (drag.hasUrls && drag.urls && drag.urls.length > 0) {
             drag.accept(Qt.CopyAction)
@@ -1616,7 +1647,11 @@ Item {
 
             Text {
               anchors.verticalCenter: parent.verticalCenter
-              text: root.settingsOpen ? "OmachatGPT Settings" : (root.historyOpen ? "History" : "OmachatGPT")
+              text: root.settingsOpen
+                ? "OmachatGPT Settings"
+                : (root.helpOpen
+                  ? "OmachatGPT Help"
+                  : (root.historyOpen ? "History" : "OmachatGPT"))
               color: root.accent
               font.family: Style.font.family
               font.pixelSize: Style.font.title
@@ -1633,7 +1668,7 @@ Item {
             // OpenRouter Model Picker Trigger
             BorderSurface {
               id: modelPickerButton
-              visible: !root.settingsOpen && !root.historyOpen
+              visible: !root.settingsOpen && !root.historyOpen && !root.helpOpen
               width: Math.min(
                 Style.space(260),
                 Math.max(Style.space(140), modelPickerLabel.implicitWidth + Style.space(34))
@@ -1762,10 +1797,10 @@ Item {
               }
             }
 
-            // History Toggle Button (visible outside Settings)
+            // History Toggle Button (visible outside Settings and Help)
             PanelActionButton {
               id: historyHeaderButton
-              visible: !root.settingsOpen
+              visible: !root.settingsOpen && !root.helpOpen
               size: Style.space(28)
               iconText: root.historyOpen ? "󰅖" : "󰋚"
               tooltipText: root.historyOpen ? "Back to conversation (Esc)" : "History (Ctrl+K)"
@@ -1779,9 +1814,9 @@ Item {
               onClicked: root.toggleHistory()
             }
 
-            // Close Settings Button (only visible inside Settings view)
+            // Close Settings / Help Button
             PanelActionButton {
-              visible: root.settingsOpen
+              visible: root.settingsOpen || root.helpOpen
               size: Style.space(28)
               iconText: "󰅖"
               tooltipText: "Back to conversation (Esc)"
@@ -1790,7 +1825,7 @@ Item {
               bordered: true
               fontFamily: Style.font.family
               fontSize: Style.font.body
-              onClicked: root.closeSettings()
+              onClicked: root.settingsOpen ? root.closeSettings() : root.closeHelp()
             }
           }
         }
@@ -1802,7 +1837,7 @@ Item {
           id: settingsScroll
           visible: root.settingsOpen
           width: parent.width
-          height: parent.height - Style.space(76)
+          height: parent.height - Style.space(52)
           contentWidth: width
           contentHeight: settingsColumn.implicitHeight
           clip: true
@@ -2489,13 +2524,161 @@ Item {
           }
         }
 
+        // ---------- Help View ----------
+        Flickable {
+          id: helpScroll
+          visible: !root.settingsOpen && root.helpOpen
+          focus: root.helpOpen
+          width: parent.width
+          height: parent.height - Style.space(52)
+          contentWidth: width
+          contentHeight: helpColumn.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          interactive: contentHeight > height
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          Keys.onPressed: function(event) {
+            if (event.key === Qt.Key_Escape) {
+              root.closeHelp()
+              event.accepted = true
+            } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_W) {
+              root.dismiss()
+              event.accepted = true
+            } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Comma) {
+              root.openSettings()
+              event.accepted = true
+            } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
+              root.openHistory()
+              event.accepted = true
+            }
+          }
+
+          Column {
+            id: helpColumn
+            width: helpScroll.width
+            spacing: Style.space(12)
+
+            BorderSurface {
+              width: parent.width
+              implicitHeight: helpConvColumn.implicitHeight + Style.space(28)
+              color: Style.normalFillFor(root.foreground, root.accent)
+              borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+              radius: Style.cornerRadius
+              padding: Style.space(14)
+
+              Column {
+                id: helpConvColumn
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  text: "CONVERSATION & PANEL"
+                  color: root.accent
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  wrapMode: Text.WordWrap
+                  color: root.foreground
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  lineHeight: 1.45
+                  text: root.configuredShortcutLabel + "  —  Toggle Panel\n"
+                    + "Enter  —  Send message\n"
+                    + "Shift+Enter  —  Insert newline\n"
+                    + "Super+N / Ctrl+N  —  New Chat\n"
+                    + "Ctrl+W  —  Hide Panel (active response continues)\n"
+                    + "PageUp / PageDown  —  Scroll transcript\n"
+                    + "Esc  —  Close lightbox / popup / view, stop response, or hide Panel"
+                }
+              }
+            }
+
+            BorderSurface {
+              width: parent.width
+              implicitHeight: helpImageColumn.implicitHeight + Style.space(28)
+              color: Style.normalFillFor(root.foreground, root.accent)
+              borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+              radius: Style.cornerRadius
+              padding: Style.space(14)
+
+              Column {
+                id: helpImageColumn
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  text: "COMPOSER & IMAGE ATTACHMENTS"
+                  color: root.accent
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  wrapMode: Text.WordWrap
+                  color: root.foreground
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  lineHeight: 1.45
+                  text: "Ctrl+V  —  Paste image from clipboard (or text if no image)\n"
+                    + "Paperclip button / Drag & drop  —  Attach up to 5 images per message\n"
+                    + "Click thumbnail  —  Open full-panel image lightbox\n"
+                    + "Copy button on image-only message  —  Copy image to clipboard"
+                }
+              }
+            }
+
+            BorderSurface {
+              width: parent.width
+              implicitHeight: helpHistoryColumn.implicitHeight + Style.space(28)
+              color: Style.normalFillFor(root.foreground, root.accent)
+              borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+              radius: Style.cornerRadius
+              padding: Style.space(14)
+
+              Column {
+                id: helpHistoryColumn
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  text: "HISTORY & SETTINGS"
+                  color: root.accent
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  wrapMode: Text.WordWrap
+                  color: root.foreground
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  lineHeight: 1.45
+                  text: "Ctrl+K  —  Toggle History\n"
+                    + "Up / Down / Enter  —  Select and reopen saved conversation\n"
+                    + "Ctrl+Backspace / Ctrl+Delete  —  Delete selected conversation\n"
+                    + "Ctrl+,  —  Open Settings (API key, models, shortcut, retention)"
+                }
+              }
+            }
+          }
+        }
+
         // ---------- History View ----------
         Item {
           id: historyContainer
-          visible: !root.settingsOpen && root.historyOpen
+          visible: !root.settingsOpen && !root.helpOpen && root.historyOpen
           focus: root.historyOpen
           width: parent.width
-          height: parent.height - Style.space(76)
+          height: parent.height - Style.space(52)
 
           Keys.onPressed: function(event) {
             if (event.key === Qt.Key_Escape) {
@@ -2830,11 +3013,11 @@ Item {
         // ---------- Chat Transcript View ----------
         Item {
           id: transcriptContainer
-          visible: !root.settingsOpen && !root.historyOpen
+          visible: !root.settingsOpen && !root.helpOpen && !root.historyOpen
           width: parent.width
           height: Math.max(
             Style.space(120),
-            parent.height - Style.space(142)
+            parent.height - Style.space(116)
               - Math.max(0, composer.height - Style.spacing.controlHeight)
               - (stagedStrip.visible ? stagedStrip.height + Style.space(6) : 0)
           )
@@ -3317,7 +3500,7 @@ Item {
         }
 
         Rectangle {
-          visible: !root.settingsOpen && !root.historyOpen
+          visible: !root.settingsOpen && !root.helpOpen && !root.historyOpen
           width: parent.width
           height: 1
           color: Color.popups.border
@@ -3325,7 +3508,7 @@ Item {
 
         // ---------- Status & Action Row ----------
         Item {
-          visible: !root.settingsOpen && !root.historyOpen
+          visible: !root.settingsOpen && !root.helpOpen && !root.historyOpen
           width: parent.width
           height: Style.space(22)
 
@@ -3542,7 +3725,7 @@ Item {
         // ---------- Composer ----------
         Column {
           id: composerArea
-          visible: !root.settingsOpen && !root.historyOpen
+          visible: !root.settingsOpen && !root.helpOpen && !root.historyOpen
           width: parent.width
           spacing: Style.space(6)
 
@@ -3627,15 +3810,21 @@ Item {
             }
           }
 
-          Row {
+          Item {
+            id: composerRow
             width: parent.width
-            spacing: Style.space(6)
+            height: composer.height
+
+            property real singleLineHeight: Math.max(
+              Style.spacing.controlHeight,
+              Math.ceil(prompt.font.pixelSize * 1.45) + prompt.topPadding + prompt.bottomPadding
+            )
 
             PanelActionButton {
               id: attachImageButton
+              anchors.left: parent.left
               anchors.bottom: parent.bottom
-              anchors.bottomMargin: Math.max(0, Math.round((Style.spacing.controlHeight - size) / 2))
-              size: Style.spacing.controlHeight
+              size: composerRow.singleLineHeight
               iconText: "󰁦"
               tooltipText: root.stagedAttachments && root.stagedAttachments.length >= 5
                 ? "Maximum 5 images attached"
@@ -3652,7 +3841,10 @@ Item {
 
             ScrollView {
               id: composer
-              width: parent.width - attachImageButton.width - Style.space(6)
+              anchors.left: attachImageButton.right
+              anchors.leftMargin: Style.space(6)
+              anchors.right: parent.right
+              anchors.top: parent.top
               height: Math.min(
                 Style.space(120),
                 Math.max(
@@ -3660,6 +3852,11 @@ Item {
                   prompt.contentHeight + prompt.topPadding + prompt.bottomPadding
                 )
               )
+              onHeightChanged: {
+                if (prompt.lineCount <= 1 && height > 0) {
+                  composerRow.singleLineHeight = height
+                }
+              }
               clip: true
               ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
               ScrollBar.vertical.policy: height >= Style.space(120)
@@ -3705,6 +3902,7 @@ Item {
                     else if (errorDetailsPopup.opened) errorDetailsPopup.close()
                     else if (modelPopup.opened) modelPopup.close()
                     else if (root.settingsOpen) root.closeSettings()
+                    else if (root.helpOpen) root.closeHelp()
                     else if (root.historyOpen) root.closeHistory()
                     else if (root.thinking) root.interrupt()
                     else root.dismiss()
@@ -3739,20 +3937,6 @@ Item {
               }
             }
           }
-        }
-
-        // ---------- Footer Hints ----------
-        Text {
-          width: parent.width
-          text: root.settingsOpen
-            ? "Enter save/add  ·  Esc back to chat"
-            : (root.historyOpen
-              ? "↑↓ select  ·  Enter open  ·  Ctrl+Bksp delete  ·  Super+N new chat  ·  Esc back"
-              : "Enter send  ·  Shift+Enter newline  ·  Ctrl+K history  ·  Super+N new chat  ·  Ctrl+, settings  ·  Esc close")
-          color: root.dim
-          horizontalAlignment: Text.AlignHCenter
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
         }
       }
 
