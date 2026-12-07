@@ -340,7 +340,7 @@ export class ChatClient extends EventEmitter {
     readyState(resumed = true) {
         return {
             conversationId: this.conversationId,
-            messages: this.messages,
+            messages: this.messages.map(({ reasoning: _reasoning, ...visible }) => visible),
             resumed,
             model: this.model,
             retention: this.retention,
@@ -445,6 +445,11 @@ export class ChatClient extends EventEmitter {
                         this.citationSources.set(source.refId, source);
                     }
                 },
+                onReasoning: (reasoning) => {
+                    if (this.activeExecution?.id === executionId) {
+                        execution.reasoning = reasoning || undefined;
+                    }
+                },
                 onDelta: (rawDelta) => {
                     if (this.activeExecution?.id !== executionId)
                         return;
@@ -485,9 +490,15 @@ export class ChatClient extends EventEmitter {
             return;
         }
         const rawText = outcome.type === "completed" ? outcome.fullText || execution.streamedText : execution.streamedText;
+        const reasoning = outcome.type === "completed" ? execution.reasoning : undefined;
         const normalized = normalizeAssistantText(rawText, this.citationSources.values());
         if (normalized) {
-            this.messages.push({ id: execution.itemId, role: "assistant", text: normalized });
+            this.messages.push({
+                id: execution.itemId,
+                role: "assistant",
+                text: normalized,
+                ...(reasoning ? { reasoning } : {}),
+            });
         }
         this.mutationPending = true;
         try {
