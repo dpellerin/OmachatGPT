@@ -12,6 +12,7 @@ export interface ChatMessage {
   id: string;
   role: Role;
   text: string;
+  reasoning?: string;
 }
 
 export interface ErrorDetails {
