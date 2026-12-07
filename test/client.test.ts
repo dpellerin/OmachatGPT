@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {mkdtemp, readFile, writeFile} from "node:fs/promises";
+import {mkdtemp, readFile, stat, writeFile} from "node:fs/promises";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {ChatClient} from "../src/client.js";
@@ -738,6 +738,155 @@ test("History operations are blocked while a turn is active", async () => {
     assert.equal(history.length, 1);
   } finally {
     releaseTurn();
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("ChatClient stages images, sends image-only message with auto-title, persists private attachments, and cleans up on delete", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-client-img-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig({key: "sk-or-test-key"}, cfgPath);
+
+  const imgFile = join(stateDir, "shot.png");
+  await writeFile(imgFile, Buffer.from("fake-png-file"));
+  const badFile = join(stateDir, "notes.pdf");
+  await writeFile(badFile, Buffer.from("fake-pdf"));
+
+  const sentBodies: Array<Record<string, unknown>> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    sentBodies.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+    return sseResponse([{choices: [{delta: {content: "Nice screenshot!"}}]}]);
+  };
+
+  const fakeMagick = async (args: string[]) => {
+    if (args[0] === "identify") return Buffer.from("800 600 False\n");
+    return Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02, 0x03]);
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+    magickRunner: fakeMagick,
+  });
+
+  try {
+    await client.connect();
+    const staged = await client.stageImageFiles([imgFile, badFile], 0);
+    assert.equal(staged.accepted.length, 1);
+    assert.equal(staged.accepted[0]?.mediaType, "image/png");
+    assert.ok(staged.accepted[0]?.previewUrl.startsWith("data:image/png;base64,"));
+    assert.equal(staged.notice, "Skipped 1 unsupported file.");
+
+    let conversationId = "";
+    client.once("conversation", (id: string) => {
+      conversationId = id;
+    });
+    const done = new Promise<void>((resolve) => client.once("done", resolve));
+    await client.send("", "u-img-1", "exec-img-1", [staged.accepted[0]!.id]);
+    await done;
+
+    assert.ok(conversationId);
+    const history = await client.listHistory();
+    assert.equal(history.length, 1);
+    assert.equal(history[0]?.title, "Image");
+
+    // Verify attachment file is persisted with 0600 permissions under attachments/<conv-id>/<att-id>.png
+    const attPath = join(stateDir, "attachments", conversationId, staged.accepted[0]!.fileName);
+    assert.equal((await stat(attPath)).mode & 0o777, 0o600);
+
+    // Verify OpenRouter received image_url data URL
+    const sentMessages = sentBodies[0]?.messages as Array<{role: string; content: unknown}>;
+    const userParts = sentMessages[1]?.content as Array<Record<string, unknown>>;
+    assert.equal(userParts.length, 1);
+    assert.equal(userParts[0]?.type, "image_url");
+
+    // Deleting conversation cleans up attachment directory
+    await client.deleteConversation(conversationId);
+    await assert.rejects(stat(join(stateDir, "attachments", conversationId)), {code: "ENOENT"});
+  } finally {
+    await client.close();
+    delete process.env.OMACHATGPT_STATE_DIR;
+  }
+});
+
+test("vision-unsupported HTTP 400 error allows switching to a vision-capable model and clicking Retry without re-attaching", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "omachatgpt-vision-retry-"));
+  process.env.OMACHATGPT_STATE_DIR = stateDir;
+  const cfgPath = join(stateDir, "openrouter.json");
+  await saveOpenRouterConfig(
+    {
+      key: "sk-or-test-key",
+      models: [
+        {model: "deepseek/deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash"},
+        {model: "google/gemma-4-26b-a4b-it", displayName: "Gemma 4 26B A4B"},
+      ],
+    },
+    cfgPath,
+  );
+
+  const imgFile = join(stateDir, "photo.jpg");
+  await writeFile(imgFile, Buffer.from("fake-jpg"));
+
+  const modelsRequested: string[] = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as {
+      model: string;
+      messages: Array<{role: string; content: unknown}>;
+    };
+    modelsRequested.push(body.model);
+    if (body.model === "deepseek/deepseek-v4.1-flash") {
+      return new Response(
+        JSON.stringify({error: {message: "No endpoints found that support image input"}}),
+        {status: 400, headers: {"Content-Type": "application/json"}},
+      );
+    }
+    // Verify image is still present on Retry!
+    const userContent = body.messages[1]?.content;
+    assert.ok(Array.isArray(userContent));
+    assert.ok(userContent.some((p: Record<string, unknown>) => p.type === "image_url"));
+    return sseResponse([{choices: [{delta: {content: "I can see the photo now!"}}]}]);
+  };
+
+  const fakeMagick = async (args: string[]) => {
+    if (args[0] === "identify") return Buffer.from("400 300 True\n");
+    return Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+  };
+
+  const client = new ChatClient({
+    openRouterConfigPath: cfgPath,
+    shortcutConfigPath: join(stateDir, "shortcut.json"),
+    hyprBindingsPath: join(stateDir, "bindings.lua"),
+    openRouterFetch: fakeFetch,
+    magickRunner: fakeMagick,
+  });
+
+  try {
+    await client.connect();
+    const staged = await client.stageImageFiles([imgFile], 0);
+    const failedError = new Promise<Error>((resolve) => client.once("error", resolve));
+
+    await client.send("Describe this", "u-v1", "exec-v1", [staged.accepted[0]!.id]);
+    const err = await failedError;
+    assert.ok(err instanceof OpenRouterError);
+    assert.equal(err.isVisionUnsupported, true);
+    assert.match(err.message, /switch to a vision-capable OpenRouter model and click Retry/i);
+
+    // Switch to vision-capable model and Retry without re-attaching
+    await client.selectModel("google/gemma-4-26b-a4b-it");
+    const messages: string[] = [];
+    client.on("message", (_id: string, text: string) => messages.push(text));
+    const done = new Promise<void>((resolve) => client.once("done", resolve));
+
+    await client.retry("u-v1", "exec-v2");
+    await done;
+
+    assert.deepEqual(modelsRequested, ["deepseek/deepseek-v4.1-flash", "google/gemma-4-26b-a4b-it"]);
+    assert.equal(messages.at(-1), "I can see the photo now!");
+  } finally {
     await client.close();
     delete process.env.OMACHATGPT_STATE_DIR;
   }

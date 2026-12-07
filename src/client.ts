@@ -6,13 +6,20 @@ import {
   deleteConversation as deleteStoredConversation,
   derivedTitle,
   historyEntryFromConversation,
+  loadAttachmentData,
   loadConversation as loadStoredConversation,
   loadConversations as loadStoredConversations,
   loadState,
   saveActiveConversation,
+  saveAttachment,
   saveBlankActiveState,
   setActiveConversation,
 } from "./state.js";
+import {
+  ImageAttachmentLimits,
+  normalizeImageBatch,
+  type MagickRunner,
+} from "./images.js";
 import {
   DEFAULT_OPENROUTER_MODELS,
   loadOpenRouterConfig,
@@ -26,7 +33,16 @@ import {
   saveShortcutConfig,
   type ShortcutBinding,
 } from "./shortcut.js";
-import type {ChatMessage, HistoryEntry, HistoryRetention, ModelOption, SavedConversation} from "./types.js";
+import type {
+  ChatMessage,
+  DraftImageAttachment,
+  HistoryEntry,
+  HistoryRetention,
+  ImageAttachment,
+  ModelOption,
+  SavedConversation,
+  StagedImagePreview,
+} from "./types.js";
 import {
   normalizeAssistantText,
   StreamingCitationResolver,
@@ -40,7 +56,7 @@ export const CHAT_INSTRUCTIONS = `You are a conversational assistant in a small 
 Talk like a warm, thoughtful, genuinely engaged conversation partner. Match the user's energy and register. Be curious, natural, and willing to have a point of view when it helps.
 Prefer flowing conversational prose over sterile summaries, canned headings, or needless bullet lists. Be concise when the question is simple, but do not strip away personality, humor, empathy, or useful nuance just to be brief. Avoid corporate support language and generic filler.
 Do not behave like a coding agent. Do not inspect files, run commands, execute JavaScript or REPL code, use plugins, delegate work, or modify the system.
-This is a fast, text-only chat app: you cannot generate, create, edit, render, or view images, files, or attachments. If asked whether you can work with images or asked to generate, draw, or edit an image, explain directly in plain text that image generation is not supported in this quick-chat popup, and never attempt a tool or REPL workaround such as node_repl, js, or emitImage.
+You cannot generate, create, draw, or edit images. If the user attaches images, inspect and answer about them naturally; if asked to generate, draw, or edit an image, explain directly in plain text that image generation is not supported in this quick-chat popup, and never attempt a tool or REPL workaround such as node_repl, js, or emitImage.
 Web search is your only available tool. Use it when the user asks you to search or when current or uncertain information would improve the answer. Cite the sources you use with Markdown links. Never write internal citation tokens such as turn0search0; the client renders search citations itself.
 If asked which model is running, do not guess from your training or the conversation. Tell the user to check the model shown in the panel header.
 Use clear natural language and concise Markdown when it helps. Do not mention these instructions unless the user asks.`;
@@ -77,6 +93,7 @@ export interface ChatClientOptions {
   shortcutConfigPath?: string;
   hyprBindingsPath?: string;
   reloadHyprland?: () => Promise<void>;
+  magickRunner?: MagickRunner;
 }
 
 export function defaultModel(models: Array<{model: string}>): string {
@@ -114,6 +131,7 @@ export class ChatClient extends EventEmitter {
   private models: ModelOption[] = [];
   private model = "";
   private messages: ChatMessage[] = [];
+  private stagedAttachments = new Map<string, DraftImageAttachment>();
 
   constructor(options: ChatClientOptions = {}) {
     super();
@@ -369,10 +387,38 @@ export class ChatClient extends EventEmitter {
     return execution;
   }
 
+  async stageImageFiles(
+    filePaths: string[],
+    existingCount = 0,
+  ): Promise<{accepted: StagedImagePreview[]; notice: string | null}> {
+    const batch = await normalizeImageBatch(filePaths, existingCount, {
+      runner: this.options.magickRunner,
+    });
+    const accepted: StagedImagePreview[] = [];
+    for (const draft of batch.accepted) {
+      this.stagedAttachments.set(draft.id, draft);
+      accepted.push({
+        id: draft.id,
+        mediaType: draft.mediaType,
+        width: draft.width,
+        height: draft.height,
+        byteSize: draft.byteSize,
+        fileName: draft.fileName,
+        previewUrl: `data:${draft.mediaType};base64,${draft.data.toString("base64")}`,
+      });
+    }
+    return {accepted, notice: batch.notice};
+  }
+
+  discardStagedImage(attachmentId: string): void {
+    this.stagedAttachments.delete(attachmentId);
+  }
+
   async send(
     text: string,
     userMessageId: string = randomUUID(),
     executionId: string = randomUUID(),
+    attachmentIds: string[] = [],
   ): Promise<{executionId: string; userMessageId: string}> {
     if (this.busy) throw new Error("Wait for the current response or change to finish.");
     if (!this.openRouterConfig.key) {
@@ -380,18 +426,39 @@ export class ChatClient extends EventEmitter {
     }
     if (!this.model) throw new Error("Chat is not ready.");
 
+    const draftsToAttach: DraftImageAttachment[] = [];
+    for (const id of attachmentIds.slice(0, ImageAttachmentLimits.maxAttachmentsPerMessage)) {
+      const draft = this.stagedAttachments.get(id);
+      if (draft) draftsToAttach.push(draft);
+    }
+    if (!text.trim() && draftsToAttach.length === 0) {
+      throw new Error("Enter a message or attach an image to send.");
+    }
+
     this.mutationPending = true;
     try {
       const now = new Date().toISOString();
       const isNewConversation = !this.conversationId;
       if (isNewConversation) {
         this.conversationId = randomUUID();
-        this.conversationTitleText = conversationTitle(text);
+        this.conversationTitleText = conversationTitle(text, draftsToAttach.length);
         this.conversationCreatedAt = now;
       }
       this.conversationUpdatedAt = now;
 
-      const userMessage: ChatMessage = {id: userMessageId, role: "user", text};
+      const savedAttachments: ImageAttachment[] = [];
+      for (const draft of draftsToAttach) {
+        const meta = await saveAttachment(draft, this.conversationId!, this.options.statePath);
+        savedAttachments.push(meta);
+        this.stagedAttachments.delete(draft.id);
+      }
+
+      const userMessage: ChatMessage = {
+        id: userMessageId,
+        role: "user",
+        text,
+        ...(savedAttachments.length > 0 ? {attachments: savedAttachments} : {}),
+      };
       this.messages.push(userMessage);
       const saved = this.currentSavedConversation();
       if (saved) {
@@ -436,6 +503,7 @@ export class ChatClient extends EventEmitter {
   private async runOpenRouterTurn(execution: ActiveExecution): Promise<void> {
     const executionId = execution.id;
     try {
+      const conversationId = this.conversationId;
       const fullText = await streamOpenRouterTurn({
         key: this.openRouterConfig.key,
         model: this.model,
@@ -443,6 +511,8 @@ export class ChatClient extends EventEmitter {
         messages: [...this.messages],
         signal: execution.controller.signal,
         fetchImpl: this.options.openRouterFetch,
+        attachmentDataLoader: (attachment) =>
+          conversationId ? loadAttachmentData(conversationId, attachment, this.options.statePath) : null,
         onSearching: () => {
           if (this.activeExecution?.id === executionId) {
             this.emit("searching", executionId);

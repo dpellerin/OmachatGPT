@@ -197,3 +197,184 @@ test("streamOpenRouterTurn throws OpenRouterError with structured details on HTT
     },
   );
 });
+
+test("streamOpenRouterTurn enforces multi-turn replay budget (all current + up to 3 earlier within 10 MB) and missing-file placeholders", async () => {
+  const mkAtt = (id: string, byteSize = 100, mediaType = "image/jpeg") => ({
+    id,
+    mediaType,
+    width: 100,
+    height: 100,
+    byteSize,
+    fileName: `${id}.${mediaType === "image/png" ? "png" : "jpg"}`,
+  });
+
+  const dataMap = new Map<string, Buffer>([
+    ["old-1", Buffer.from("old-1")],
+    ["old-2", Buffer.from("old-2")],
+    ["old-3", Buffer.from("old-3")],
+    ["old-4", Buffer.from("old-4")],
+    // "old-missing" intentionally absent
+    ["cur-1", Buffer.from("cur-1")],
+    ["cur-2", Buffer.from("cur-2")],
+    ["cur-3", Buffer.from("cur-3")],
+    ["cur-4", Buffer.from("cur-4")],
+  ]);
+
+  let sentMessages: Array<{role: string; content: unknown}> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as {
+      messages: Array<{role: string; content: unknown}>;
+    };
+    sentMessages = body.messages;
+    return sseResponse([{choices: [{delta: {content: "Looked at images"}}]}]);
+  };
+
+  await streamOpenRouterTurn({
+    key: "test-key",
+    model: "google/gemma-4-26b-a4b-it",
+    instructions: "System",
+    messages: [
+      {
+        id: "u1",
+        role: "user",
+        text: "First",
+        attachments: [mkAtt("old-1"), mkAtt("old-2")],
+      },
+      {id: "a1", role: "assistant", text: "Reply 1"},
+      {
+        id: "u2",
+        role: "user",
+        text: "Second",
+        attachments: [mkAtt("old-3"), mkAtt("old-missing"), mkAtt("old-4")],
+      },
+      {id: "a2", role: "assistant", text: "Reply 2"},
+      {
+        id: "u3",
+        role: "user",
+        text: "",
+        attachments: [mkAtt("cur-1"), mkAtt("cur-2"), mkAtt("cur-3"), mkAtt("cur-4")],
+      },
+    ],
+    signal: new AbortController().signal,
+    onDelta: () => {},
+    onSearching: () => {},
+    fetchImpl: fakeFetch,
+    attachmentDataLoader: async (att) => dataMap.get(att.id) ?? null,
+  });
+
+  // sentMessages[0] is system; [1] is u1; [3] is u2; [5] is u3
+  const u1Parts = sentMessages[1]?.content as Array<Record<string, unknown>>;
+  assert.deepEqual(u1Parts[0], {type: "text", text: "First"});
+  // old-1 is 4th earlier image -> omitted; old-2 is 3rd most recent earlier -> included
+  assert.deepEqual(u1Parts[1], {type: "text", text: "[Earlier image omitted]"});
+  assert.equal(u1Parts[2]?.type, "image_url");
+
+  const u2Parts = sentMessages[3]?.content as Array<Record<string, unknown>>;
+  assert.deepEqual(u2Parts[0], {type: "text", text: "Second"});
+  // old-3 included, old-missing unavailable (does not consume 3-image cap!), old-4 included
+  assert.equal(u2Parts[1]?.type, "image_url");
+  assert.deepEqual(u2Parts[2], {type: "text", text: "[Image unavailable]"});
+  assert.equal(u2Parts[3]?.type, "image_url");
+
+  // Current turn u3 has empty text -> no empty text part, all 4 current images sent
+  const u3Parts = sentMessages[5]?.content as Array<Record<string, unknown>>;
+  assert.equal(u3Parts.length, 4);
+  assert.ok(u3Parts.every((p) => p.type === "image_url"));
+});
+
+test("streamOpenRouterTurn trims earlier images once 10 MB combined replay budget is exceeded", async () => {
+  const mkAtt = (id: string, byteSize: number) => ({
+    id,
+    mediaType: "image/jpeg",
+    width: 100,
+    height: 100,
+    byteSize,
+    fileName: `${id}.jpg`,
+  });
+
+  const sixMB = Buffer.alloc(6 * 1024 * 1024);
+  const fiveMB = Buffer.alloc(5 * 1024 * 1024);
+  const oneKB = Buffer.alloc(1024);
+
+  const dataMap = new Map<string, Buffer>([
+    ["earliest", oneKB],
+    ["recent-big", fiveMB],
+    ["current-big", sixMB],
+  ]);
+
+  let sentMessages: Array<{role: string; content: unknown}> = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as {
+      messages: Array<{role: string; content: unknown}>;
+    };
+    sentMessages = body.messages;
+    return sseResponse([{choices: [{delta: {content: "ok"}}]}]);
+  };
+
+  await streamOpenRouterTurn({
+    key: "test-key",
+    model: "google/gemma-4-26b-a4b-it",
+    instructions: "System",
+    messages: [
+      {id: "u1", role: "user", text: "Old", attachments: [mkAtt("earliest", oneKB.length), mkAtt("recent-big", fiveMB.length)]},
+      {id: "a1", role: "assistant", text: "Reply"},
+      {id: "u2", role: "user", text: "Now", attachments: [mkAtt("current-big", sixMB.length)]},
+    ],
+    signal: new AbortController().signal,
+    onDelta: () => {},
+    onSearching: () => {},
+    fetchImpl: fakeFetch,
+    attachmentDataLoader: async (att) => dataMap.get(att.id) ?? null,
+  });
+
+  const u1Parts = sentMessages[1]?.content as Array<Record<string, unknown>>;
+  // 6 MB current + 5 MB recent-big > 10 MB -> recent-big omitted, budget exhausted so earliest also omitted
+  assert.deepEqual(u1Parts[1], {type: "text", text: "[Earlier image omitted]"});
+  assert.deepEqual(u1Parts[2], {type: "text", text: "[Earlier image omitted]"});
+
+  const u2Parts = sentMessages[3]?.content as Array<Record<string, unknown>>;
+  assert.equal(u2Parts[1]?.type, "image_url");
+});
+
+test("extractOpenRouterError detects HTTP 400/422 vision-unsupported errors and streamOpenRouterTurn does not retry without tools", async () => {
+  const err400 = extractOpenRouterError(
+    400,
+    JSON.stringify({error: {message: "No endpoints found that support image input"}}),
+  );
+  assert.equal(err400.isVisionUnsupported, true);
+  assert.equal(err400.details.isVisionUnsupported, true);
+  assert.equal(
+    err400.message,
+    "This model doesn’t support image inputs. Switch to a vision-capable OpenRouter model and click Retry.",
+  );
+
+  const err422 = extractOpenRouterError(
+    422,
+    JSON.stringify({error: {message: "image_url is not supported for text-only model"}}),
+  );
+  assert.equal(err422.isVisionUnsupported, true);
+
+  let fetchCalls = 0;
+  const fakeFetch: typeof fetch = async () => {
+    fetchCalls += 1;
+    return new Response(
+      JSON.stringify({error: {message: "This model does not support image inputs"}}),
+      {status: 400, headers: {"Content-Type": "application/json"}},
+    );
+  };
+
+  await assert.rejects(
+    streamOpenRouterTurn({
+      key: "test-key",
+      model: "deepseek/deepseek-v4.1-flash",
+      instructions: "System",
+      messages: [{id: "u1", role: "user", text: "What is this?"}],
+      signal: new AbortController().signal,
+      onDelta: () => {},
+      onSearching: () => {},
+      fetchImpl: fakeFetch,
+    }),
+    (err: unknown) => err instanceof OpenRouterError && err.isVisionUnsupported === true,
+  );
+  assert.equal(fetchCalls, 1);
+});

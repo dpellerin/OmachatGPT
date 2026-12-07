@@ -8,10 +8,28 @@ export interface ModelOption {
   provider?: "openrouter";
 }
 
+export interface ImageAttachment {
+  id: string;
+  mediaType: string;
+  width: number;
+  height: number;
+  byteSize: number;
+  fileName: string;
+}
+
+export interface DraftImageAttachment extends ImageAttachment {
+  data: Buffer;
+}
+
+export interface StagedImagePreview extends ImageAttachment {
+  previewUrl: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: Role;
   text: string;
+  attachments?: ImageAttachment[];
 }
 
 export interface ErrorDetails {
@@ -20,6 +38,7 @@ export interface ErrorDetails {
   errorType?: string;
   providerCode?: string;
   upstreamMessage?: string;
+  isVisionUnsupported?: boolean;
   summary: string;
 }
 

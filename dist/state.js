@@ -32,6 +32,51 @@ export function isValidConversationId(id) {
         !id.startsWith(".") &&
         id !== "..");
 }
+export function isValidAttachmentId(id) {
+    return isValidConversationId(id);
+}
+export function attachmentFileName(attachment) {
+    const ext = attachment.mediaType === "image/png" ? "png" : "jpg";
+    return `${attachment.id}.${ext}`;
+}
+export function attachmentFilePath(conversationId, attachment, path = statePath()) {
+    if (!isValidConversationId(conversationId) || !isValidAttachmentId(attachment.id)) {
+        return null;
+    }
+    return join(attachmentsDir(path), conversationId, attachmentFileName(attachment));
+}
+export async function saveAttachment(attachment, conversationId, path = statePath()) {
+    const destPath = attachmentFilePath(conversationId, attachment, path);
+    if (!destPath) {
+        throw new Error("Invalid attachment identifier.");
+    }
+    const rootDir = dirname(path);
+    const attRoot = attachmentsDir(path);
+    const convDir = dirname(destPath);
+    await ensurePrivateDir(rootDir);
+    await ensurePrivateDir(attRoot);
+    await ensurePrivateDir(convDir);
+    await writePrivateBufferAtomic(destPath, attachment.data);
+    return {
+        id: attachment.id,
+        mediaType: attachment.mediaType,
+        width: attachment.width,
+        height: attachment.height,
+        byteSize: attachment.data.length,
+        fileName: attachmentFileName(attachment),
+    };
+}
+export async function loadAttachmentData(conversationId, attachment, path = statePath()) {
+    const filePath = attachmentFilePath(conversationId, attachment, path);
+    if (!filePath)
+        return null;
+    try {
+        return await readFile(filePath);
+    }
+    catch {
+        return null;
+    }
+}
 function conversationFilePath(id, path = statePath()) {
     if (!isValidConversationId(id))
         return null;
@@ -46,6 +91,39 @@ function normalizeRetention(value) {
     }
     return DEFAULT_RETENTION;
 }
+function parseAttachments(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    const parsed = [];
+    for (const item of raw) {
+        if (!item || typeof item !== "object")
+            continue;
+        const candidate = item;
+        if (typeof candidate.id !== "string" ||
+            !isValidAttachmentId(candidate.id) ||
+            typeof candidate.mediaType !== "string" ||
+            !candidate.mediaType ||
+            typeof candidate.width !== "number" ||
+            candidate.width <= 0 ||
+            typeof candidate.height !== "number" ||
+            candidate.height <= 0 ||
+            typeof candidate.byteSize !== "number" ||
+            candidate.byteSize < 0) {
+            continue;
+        }
+        parsed.push({
+            id: candidate.id,
+            mediaType: candidate.mediaType,
+            width: candidate.width,
+            height: candidate.height,
+            byteSize: candidate.byteSize,
+            fileName: typeof candidate.fileName === "string" && candidate.fileName
+                ? candidate.fileName
+                : attachmentFileName({ id: candidate.id, mediaType: candidate.mediaType }),
+        });
+    }
+    return parsed;
+}
 function parseMessages(raw) {
     if (!Array.isArray(raw))
         return [];
@@ -55,13 +133,20 @@ function parseMessages(raw) {
         typeof m.id === "string" &&
         (m.role === "user" || m.role === "assistant") &&
         typeof m.text === "string"))
-        .map((m) => ({
-        id: m.id,
-        role: m.role,
-        text: m.text,
-    }));
+        .map((m) => {
+        const attachments = m.role === "user" ? parseAttachments(m.attachments) : [];
+        return {
+            id: m.id,
+            role: m.role,
+            text: m.text,
+            ...(attachments.length > 0 ? { attachments } : {}),
+        };
+    });
 }
-export function conversationTitle(text) {
+export function imageFallbackLabel(count) {
+    return count === 1 ? "Image" : `${count} images`;
+}
+export function conversationTitle(text, attachmentCount = 0) {
     let title = text
         .replace(/https?:\/\/\S+/g, "")
         .replace(/[`#*_]/g, "")
@@ -71,8 +156,9 @@ export function conversationTitle(text) {
         .replace(/^(?:hey[,!]?\s+|please\s+)?(?:can|could|would) you (?:please )?(?:help me |tell me |explain to me )?/i, "")
         .replace(/^(?:(?:please|help me)\s+)+/i, "")
         .replace(/[.!?]+$/, "");
-    if (!title)
-        return "New chat";
+    if (!title) {
+        return attachmentCount > 0 ? imageFallbackLabel(attachmentCount) : "New chat";
+    }
     const words = title.split(" ");
     title = words.slice(0, 10).join(" ");
     if (title.length > 72)
@@ -83,7 +169,7 @@ export function conversationTitle(text) {
 }
 export function derivedTitle(messages) {
     const firstUser = messages.find((m) => m.role === "user");
-    return firstUser ? conversationTitle(firstUser.text) : "New chat";
+    return firstUser ? conversationTitle(firstUser.text, firstUser.attachments?.length ?? 0) : "New chat";
 }
 export function latestMessagePreview(messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -91,13 +177,17 @@ export function latestMessagePreview(messages) {
         if (!message || (message.role !== "user" && message.role !== "assistant"))
             continue;
         const collapsed = message.text.replace(/\s+/g, " ").trim();
-        if (!collapsed)
-            continue;
-        if (collapsed.length <= MAX_PREVIEW_LENGTH)
-            return collapsed;
-        const sliced = collapsed.slice(0, MAX_PREVIEW_LENGTH - 1);
-        const trimmed = sliced.replace(/\s+\S*$/, "");
-        return `${trimmed || sliced}…`;
+        if (collapsed) {
+            if (collapsed.length <= MAX_PREVIEW_LENGTH)
+                return collapsed;
+            const sliced = collapsed.slice(0, MAX_PREVIEW_LENGTH - 1);
+            const trimmed = sliced.replace(/\s+\S*$/, "");
+            return `${trimmed || sliced}…`;
+        }
+        const attachmentCount = message.attachments?.length ?? 0;
+        if (attachmentCount > 0) {
+            return imageFallbackLabel(attachmentCount);
+        }
     }
     return "";
 }
@@ -115,12 +205,12 @@ async function ensurePrivateDir(dir) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await chmod(dir, 0o700);
 }
-async function writePrivateJsonAtomic(filePath, data) {
+async function writePrivateBufferAtomic(filePath, data) {
     const dir = dirname(filePath);
     await ensurePrivateDir(dir);
     const temporary = join(dir, `.tmp-${process.pid}-${randomUUID()}`);
     try {
-        await writeFile(temporary, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+        await writeFile(temporary, data, { mode: 0o600 });
         await chmod(temporary, 0o600);
         await rename(temporary, filePath);
         await chmod(filePath, 0o600);
@@ -129,6 +219,9 @@ async function writePrivateJsonAtomic(filePath, data) {
         await unlink(temporary).catch(() => undefined);
         throw error;
     }
+}
+async function writePrivateJsonAtomic(filePath, data) {
+    await writePrivateBufferAtomic(filePath, Buffer.from(`${JSON.stringify(data, null, 2)}\n`, "utf8"));
 }
 async function readConversationFile(filePath) {
     try {
@@ -362,6 +455,81 @@ export async function deleteConversation(id, path = statePath()) {
         await saveBlankActiveState(active.model, path, active.retention);
     }
     return { removed, removedActive };
+}
+export function retentionDays(retention) {
+    switch (retention) {
+        case "7d":
+            return 7;
+        case "30d":
+            return 30;
+        case "90d":
+            return 90;
+        case "1y":
+            return 365;
+        case "forever":
+            return null;
+    }
+}
+export function isConversationExpired(updatedAt, retention, now = new Date()) {
+    const days = retentionDays(retention);
+    if (days === null)
+        return false;
+    const parsed = Date.parse(updatedAt);
+    if (Number.isNaN(parsed))
+        return false;
+    const cutoff = now.getTime() - days * 86_400_000;
+    return parsed < cutoff;
+}
+export async function pruneExpiredConversations(retention, path = statePath(), now = new Date()) {
+    const days = retentionDays(retention);
+    if (days === null) {
+        return { removedCount: 0, removedConversationIds: [], clearedActiveConversation: false };
+    }
+    const conversations = await loadConversations(path);
+    const active = await readActiveStateRecord(path);
+    const removedConversationIds = [];
+    let clearedActiveConversation = false;
+    for (const conv of conversations) {
+        if (!isConversationExpired(conv.updatedAt, retention, now))
+            continue;
+        const filePath = conversationFilePath(conv.id, path);
+        if (filePath) {
+            await unlink(filePath).catch(() => undefined);
+        }
+        await rm(join(attachmentsDir(path), conv.id), { recursive: true, force: true }).catch(() => undefined);
+        removedConversationIds.push(conv.id);
+        if (active?.activeConversationId === conv.id) {
+            clearedActiveConversation = true;
+        }
+    }
+    if (clearedActiveConversation && active) {
+        await saveBlankActiveState(active.model, path, retention);
+    }
+    return {
+        removedCount: removedConversationIds.length,
+        removedConversationIds,
+        clearedActiveConversation,
+    };
+}
+export async function clearAllConversations(path = statePath()) {
+    const conversations = await loadConversations(path);
+    const active = await readActiveStateRecord(path);
+    for (const conv of conversations) {
+        const filePath = conversationFilePath(conv.id, path);
+        if (filePath) {
+            await unlink(filePath).catch(() => undefined);
+        }
+        await rm(join(attachmentsDir(path), conv.id), { recursive: true, force: true }).catch(() => undefined);
+    }
+    await rm(attachmentsDir(path), { recursive: true, force: true }).catch(() => undefined);
+    const clearedActiveConversation = Boolean(active?.activeConversationId);
+    if (active) {
+        await saveBlankActiveState(active.model, path, active.retention);
+    }
+    return {
+        removedCount: conversations.length,
+        clearedActiveConversation,
+    };
 }
 export function friendlyError(error) {
     const message = error instanceof Error ? error.message : String(error);
