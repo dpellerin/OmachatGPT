@@ -19,6 +19,25 @@ function extractDetails(error) {
     }
     return undefined;
 }
+function emitReady(ready, notice, extra = {}) {
+    emit({
+        type: "ready",
+        conversationId: ready.conversationId,
+        messages: ready.messages,
+        notice,
+        model: ready.model,
+        retention: ready.retention,
+        reasoningEffort: ready.reasoningEffort,
+        models: ready.models,
+        openRouterConfigured: ready.openRouterConfigured,
+        openRouterKey: ready.openRouterKey,
+        openRouterModels: ready.openRouterModels,
+        defaultOpenRouterModels: ready.defaultOpenRouterModels,
+        shortcutBind: ready.shortcutBind,
+        shortcutLabel: ready.shortcutLabel,
+        ...extra,
+    });
+}
 const client = new ChatClient();
 let turnStartedAt = 0;
 let firstTokenSeen = false;
@@ -112,6 +131,7 @@ client.on("searching", (executionId) => {
     emit({ type: "searching", ...(executionId ? { executionId } : {}) });
 });
 client.on("model", (model) => emit({ type: "activeModel", model }));
+client.on("conversation", (conversationId) => emit({ type: "conversation", conversationId }));
 client.on("error", (error, executionId) => {
     if (isStaleExecution(executionId))
         return;
@@ -171,25 +191,38 @@ async function handle(command) {
     }
     if (command.type === "newChat") {
         const ready = await client.newChat();
-        emit({
-            type: "ready",
-            messages: ready.messages,
-            notice: ready.openRouterConfigured ? "New chat" : "Add an OpenRouter API key in Settings to start chatting.",
-            model: ready.model,
-            reasoningEffort: ready.reasoningEffort,
-            models: ready.models,
-            openRouterConfigured: ready.openRouterConfigured,
-            openRouterKey: ready.openRouterKey,
-            openRouterModels: ready.openRouterModels,
-            defaultOpenRouterModels: ready.defaultOpenRouterModels,
-            shortcutBind: ready.shortcutBind,
-            shortcutLabel: ready.shortcutLabel,
-        });
+        emitReady(ready, ready.openRouterConfigured ? "New chat" : "Add an OpenRouter API key in Settings to start chatting.");
         return;
     }
     if (command.type === "selectModel") {
         const ready = await client.selectModel(String(command.model || ""));
         emit({ type: "modelSelected", model: ready.model });
+        return;
+    }
+    if (command.type === "listHistory") {
+        const history = await client.listHistory();
+        emit({ type: "history", history });
+        return;
+    }
+    if (command.type === "openConversation") {
+        const ready = await client.openConversation(String(command.conversationId || ""));
+        emitReady(ready, ready.openRouterConfigured ? "Ready" : "Add an OpenRouter API key in Settings to start chatting.");
+        return;
+    }
+    if (command.type === "deleteConversation") {
+        const id = String(command.conversationId || "");
+        const result = await client.deleteConversation(id);
+        if (result.clearedActiveConversation && result.readyState) {
+            emitReady(result.readyState, result.readyState.openRouterConfigured
+                ? "New chat"
+                : "Add an OpenRouter API key in Settings to start chatting.", { clearedActiveConversation: true });
+        }
+        emit({
+            type: "history",
+            history: result.history,
+            removedConversationId: id,
+            clearedActiveConversation: result.clearedActiveConversation,
+        });
         return;
     }
     if (command.type === "reloadConfig") {
@@ -282,24 +315,11 @@ process.on("unhandledRejection", (error) => {
 });
 try {
     const ready = await client.connect();
-    emit({
-        type: "ready",
-        messages: ready.messages,
-        notice: !ready.openRouterConfigured
-            ? "Add an OpenRouter API key in Settings to start chatting."
-            : ready.resumed && ready.messages.length
-                ? "Resumed previous chat"
-                : "Ready",
-        model: ready.model,
-        reasoningEffort: ready.reasoningEffort,
-        models: ready.models,
-        openRouterConfigured: ready.openRouterConfigured,
-        openRouterKey: ready.openRouterKey,
-        openRouterModels: ready.openRouterModels,
-        defaultOpenRouterModels: ready.defaultOpenRouterModels,
-        shortcutBind: ready.shortcutBind,
-        shortcutLabel: ready.shortcutLabel,
-    });
+    emitReady(ready, !ready.openRouterConfigured
+        ? "Add an OpenRouter API key in Settings to start chatting."
+        : ready.resumed && ready.messages.length
+            ? "Resumed previous chat"
+            : "Ready");
 }
 catch (error) {
     const settings = client.getOpenRouterSettings();

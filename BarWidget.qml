@@ -33,6 +33,12 @@ BarWidget {
       shortcut: "Super+N"
     },
     {
+      action: "history",
+      icon: "󰋚",
+      label: "History",
+      shortcut: "Ctrl+K"
+    },
+    {
       action: "settings",
       icon: "󰒓",
       label: "Settings…",
@@ -93,6 +99,8 @@ BarWidget {
       }
     } else if (action === "newChat") {
       root.summonWithPayload({ action: "newChat" })
+    } else if (action === "history") {
+      root.summonWithPayload({ action: "history" })
     } else if (action === "settings") {
       root.summonWithPayload({ action: "settings" })
     }
@@ -143,6 +151,7 @@ BarWidget {
       onTextKey: function(t) {
         if (t === "c" || t === "C") root.triggerAction("toggleChat")
         else if (t === "n" || t === "N") root.triggerAction("newChat")
+        else if (t === "h" || t === "H") root.triggerAction("history")
         else if (t === "s" || t === "S" || t === ",") root.triggerAction("settings")
       }
 

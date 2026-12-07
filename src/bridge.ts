@@ -2,7 +2,7 @@
 import {randomUUID} from "node:crypto";
 import {createInterface} from "node:readline";
 import {performance} from "node:perf_hooks";
-import {ChatClient} from "./client.js";
+import {ChatClient, type ReadyState} from "./client.js";
 import {OpenRouterError} from "./openrouter.js";
 import {friendlyError} from "./state.js";
 import type {ErrorDetails} from "./types.js";
@@ -12,6 +12,9 @@ type BridgeCommand =
   | {type: "retry"; itemId?: string; executionId?: string}
   | {type: "newChat"}
   | {type: "selectModel"; model?: string}
+  | {type: "listHistory"}
+  | {type: "openConversation"; conversationId?: string}
+  | {type: "deleteConversation"; conversationId?: string}
   | {type: "reloadConfig"}
   | {type: "saveOpenRouterConfig"; key?: string; models?: Array<{model: string; displayName?: string}> | string}
   | {type: "saveShortcut"; shortcut?: string}
@@ -31,6 +34,30 @@ function extractDetails(error: unknown): ErrorDetails | undefined {
     }
   }
   return undefined;
+}
+
+function emitReady(
+  ready: ReadyState,
+  notice: string,
+  extra: Record<string, unknown> = {},
+): void {
+  emit({
+    type: "ready",
+    conversationId: ready.conversationId,
+    messages: ready.messages,
+    notice,
+    model: ready.model,
+    retention: ready.retention,
+    reasoningEffort: ready.reasoningEffort,
+    models: ready.models,
+    openRouterConfigured: ready.openRouterConfigured,
+    openRouterKey: ready.openRouterKey,
+    openRouterModels: ready.openRouterModels,
+    defaultOpenRouterModels: ready.defaultOpenRouterModels,
+    shortcutBind: ready.shortcutBind,
+    shortcutLabel: ready.shortcutLabel,
+    ...extra,
+  });
 }
 
 const client = new ChatClient();
@@ -121,6 +148,7 @@ client.on("searching", (executionId?: string) => {
   emit({type: "searching", ...(executionId ? {executionId} : {})});
 });
 client.on("model", (model: string) => emit({type: "activeModel", model}));
+client.on("conversation", (conversationId: string) => emit({type: "conversation", conversationId}));
 client.on("error", (error: Error, executionId?: string) => {
   if (isStaleExecution(executionId)) return;
   flushDelta();
@@ -176,25 +204,48 @@ async function handle(command: BridgeCommand): Promise<void> {
   }
   if (command.type === "newChat") {
     const ready = await client.newChat();
-    emit({
-      type: "ready",
-      messages: ready.messages,
-      notice: ready.openRouterConfigured ? "New chat" : "Add an OpenRouter API key in Settings to start chatting.",
-      model: ready.model,
-      reasoningEffort: ready.reasoningEffort,
-      models: ready.models,
-      openRouterConfigured: ready.openRouterConfigured,
-      openRouterKey: ready.openRouterKey,
-      openRouterModels: ready.openRouterModels,
-      defaultOpenRouterModels: ready.defaultOpenRouterModels,
-      shortcutBind: ready.shortcutBind,
-      shortcutLabel: ready.shortcutLabel,
-    });
+    emitReady(
+      ready,
+      ready.openRouterConfigured ? "New chat" : "Add an OpenRouter API key in Settings to start chatting.",
+    );
     return;
   }
   if (command.type === "selectModel") {
     const ready = await client.selectModel(String(command.model || ""));
     emit({type: "modelSelected", model: ready.model});
+    return;
+  }
+  if (command.type === "listHistory") {
+    const history = await client.listHistory();
+    emit({type: "history", history});
+    return;
+  }
+  if (command.type === "openConversation") {
+    const ready = await client.openConversation(String(command.conversationId || ""));
+    emitReady(
+      ready,
+      ready.openRouterConfigured ? "Ready" : "Add an OpenRouter API key in Settings to start chatting.",
+    );
+    return;
+  }
+  if (command.type === "deleteConversation") {
+    const id = String(command.conversationId || "");
+    const result = await client.deleteConversation(id);
+    if (result.clearedActiveConversation && result.readyState) {
+      emitReady(
+        result.readyState,
+        result.readyState.openRouterConfigured
+          ? "New chat"
+          : "Add an OpenRouter API key in Settings to start chatting.",
+        {clearedActiveConversation: true},
+      );
+    }
+    emit({
+      type: "history",
+      history: result.history,
+      removedConversationId: id,
+      clearedActiveConversation: result.clearedActiveConversation,
+    });
     return;
   }
   if (command.type === "reloadConfig") {
@@ -286,24 +337,14 @@ process.on("unhandledRejection", (error) => {
 
 try {
   const ready = await client.connect();
-  emit({
-    type: "ready",
-    messages: ready.messages,
-    notice: !ready.openRouterConfigured
+  emitReady(
+    ready,
+    !ready.openRouterConfigured
       ? "Add an OpenRouter API key in Settings to start chatting."
       : ready.resumed && ready.messages.length
         ? "Resumed previous chat"
         : "Ready",
-    model: ready.model,
-    reasoningEffort: ready.reasoningEffort,
-    models: ready.models,
-    openRouterConfigured: ready.openRouterConfigured,
-    openRouterKey: ready.openRouterKey,
-    openRouterModels: ready.openRouterModels,
-    defaultOpenRouterModels: ready.defaultOpenRouterModels,
-    shortcutBind: ready.shortcutBind,
-    shortcutLabel: ready.shortcutLabel,
-  });
+  );
 } catch (error) {
   const settings = client.getOpenRouterSettings();
   emit({

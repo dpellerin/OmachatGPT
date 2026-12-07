@@ -1,5 +1,7 @@
 export type Role = "user" | "assistant";
 
+export type HistoryRetention = "7d" | "30d" | "90d" | "1y" | "forever";
+
 export interface ModelOption {
   model: string;
   displayName: string;
@@ -21,10 +23,39 @@ export interface ErrorDetails {
   summary: string;
 }
 
-export interface PersistedState {
-  version: 3;
-  threadId: string;
-  model: string;
+export interface SavedConversation {
+  id: string;
+  title: string;
+  createdAt: string;
   updatedAt: string;
-  messages?: ChatMessage[];
+  model: string;
+  messages: ChatMessage[];
+}
+
+export interface HistoryEntry {
+  id: string;
+  title: string;
+  updatedAt: string;
+  preview: string;
+  model: string;
+  messageCount: number;
+}
+
+export interface ActiveStateRecord {
+  version: 4;
+  activeConversationId: string | null;
+  model: string;
+  retention: HistoryRetention;
+  updatedAt: string;
+}
+
+export interface PersistedState {
+  version: 4;
+  conversationId: string | null;
+  title?: string;
+  createdAt?: string;
+  model: string;
+  retention: HistoryRetention;
+  updatedAt: string;
+  messages: ChatMessage[];
 }
