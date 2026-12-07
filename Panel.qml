@@ -18,7 +18,7 @@ Item {
   property bool expectedStop: false
   property bool settingsOpen: false
   property string pendingOpenAction: ""
-  property string notice: "Connecting to ChatGPT…"
+  property string notice: "Starting OmachatGPT…"
   property string modelIndicator: ""
   property string selectedModel: ""
   property var availableModels: []
@@ -61,7 +61,7 @@ Item {
     { model: "deepseek/deepseek-v4-pro-0813", displayName: "DeepSeek V4 Pro", provider: "openrouter" }
   ]
   property string newModelInput: ""
-  property string openRouterStatus: "Enter an OpenRouter API key to use open-weight models alongside OpenAI."
+  property string openRouterStatus: "Add an OpenRouter API key to start chatting."
   property string settingsError: ""
 
   // Global shortcut settings state
@@ -94,28 +94,6 @@ Item {
     : defaultBarSize
   readonly property int topClearance: (barPosition === "top" ? liveBarSize : 0) + Style.gapsOut
   readonly property int rightClearance: (barPosition === "right" ? liveBarSize : 0) + Style.gapsOut
-
-  readonly property var openAiModelsList: {
-    var out = []
-    for (var i = 0; i < root.availableModels.length; i++) {
-      var item = root.availableModels[i]
-      if (item && item.provider !== "openrouter" && String(item.model || "").indexOf("/") === -1) {
-        out.push(item)
-      }
-    }
-    return out
-  }
-
-  readonly property var openRouterModelsList: {
-    var out = []
-    for (var i = 0; i < root.availableModels.length; i++) {
-      var item = root.availableModels[i]
-      if (item && (item.provider === "openrouter" || String(item.model || "").indexOf("/") !== -1)) {
-        out.push(item)
-      }
-    }
-    return out
-  }
 
   ListModel { id: conversation }
 
@@ -205,7 +183,7 @@ Item {
     root.thinking = false
     root.modelChangePending = false
     root.lastTurnFailed = false
-    root.notice = "Connecting to ChatGPT…"
+    root.notice = "Starting OmachatGPT…"
     root.modelIndicator = ""
     root.selectedModel = ""
     root.availableModels = []
@@ -289,8 +267,8 @@ Item {
     var count = root.openRouterModels ? root.openRouterModels.length : 0
     if (trimmed === "") {
       root.openRouterStatus = saved
-        ? "Saved · Add an API key to enable OpenRouter models in the header picker."
-        : "Enter an OpenRouter API key to use open-weight models alongside OpenAI."
+        ? "Saved · Add an API key to start chatting."
+        : "Add an OpenRouter API key to start chatting."
     } else {
       root.openRouterStatus = (saved ? "Saved · " : "")
         + count + " OpenRouter model" + (count === 1 ? "" : "s") + " enabled in the header picker."
@@ -522,7 +500,7 @@ Item {
 
   function sendMessage() {
     var text = prompt.text.trim()
-    if (!text || !root.connected || root.thinking || root.modelChangePending) return
+    if (!text || !root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending) return
     prompt.text = ""
     root.lastRequest = text
     root.lastTurnFailed = false
@@ -537,7 +515,7 @@ Item {
   }
 
   function retryLastMessage() {
-    if (!root.connected || root.thinking || root.modelChangePending || root.lastRequest === "") return
+    if (!root.connected || !root.openRouterConfigured || root.thinking || root.modelChangePending || root.lastRequest === "") return
     prompt.text = root.lastRequest
     root.sendMessage()
   }
@@ -787,10 +765,13 @@ Item {
     } else if (event.type === "modelsUpdated") {
       root.applyOpenRouterPayload(event, true)
       root.availableModels = event.models || []
-      if (event.model) root.updateModelSelection(event.model)
-      if (!root.connected && root.availableModels.length > 0) {
+      root.updateModelSelection(event.model || "")
+      if (root.openRouterConfigured && root.availableModels.length > 0) {
         root.connected = true
+        root.lastTurnFailed = false
         root.notice = "Ready"
+      } else if (!root.openRouterConfigured) {
+        root.notice = "Add an OpenRouter API key in Settings to start chatting."
       }
     } else if (event.type === "shortcutUpdated") {
       root.recordingShortcut = false
@@ -848,8 +829,8 @@ Item {
       if (!root.expectedStop) {
         root.connected = false
         root.thinking = false
-        if (root.opened && (root.notice === "Connecting to ChatGPT…" || root.notice === "Ready"))
-          root.notice = "ChatGPT stopped unexpectedly (exit " + exitCode + ")"
+        if (root.opened && (root.notice === "Starting OmachatGPT…" || root.notice === "Ready"))
+          root.notice = "OmachatGPT stopped unexpectedly (exit " + exitCode + ")"
       }
       root.expectedStop = false
     }
@@ -953,7 +934,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(6)
 
-            // Unified Model Picker Trigger (OpenAI + OpenRouter)
+            // OpenRouter Model Picker Trigger
             BorderSurface {
               id: modelPickerButton
               visible: !root.settingsOpen
@@ -1014,7 +995,7 @@ Item {
 
               PanelToolTip {
                 visible: modelPickerMouse.containsMouse && !modelPopup.opened
-                text: "Select OpenAI or OpenRouter model"
+                text: "Select OpenRouter model"
                 fontFamily: Style.font.family
               }
 
@@ -1048,44 +1029,8 @@ Item {
                     width: parent.width
                     spacing: Style.space(2)
 
-                    // OpenAI Section
-                    PanelSectionHeader {
-                      visible: root.openAiModelsList.length > 0
-                      text: "OPENAI"
-                      foreground: root.foreground
-                      fontFamily: Style.font.family
-                      leftPadding: Style.space(8)
-                      bottomPadding: Style.space(2)
-                    }
-
                     Repeater {
-                      model: root.openAiModelsList
-                      delegate: ModelMenuItem {
-                        required property var modelData
-                        width: modelMenuColumn.width
-                        label: String(modelData.displayName || modelData.model)
-                        selected: modelData.model === root.selectedModel
-                        onTriggered: root.chooseModel(modelData.model)
-                      }
-                    }
-
-                    PanelSeparator {
-                      visible: root.openAiModelsList.length > 0
-                      foreground: root.foreground
-                    }
-
-                    // OpenRouter Section
-                    PanelSectionHeader {
-                      text: "OPENROUTER"
-                      foreground: root.foreground
-                      fontFamily: Style.font.family
-                      leftPadding: Style.space(8)
-                      topPadding: root.openAiModelsList.length > 0 ? Style.space(4) : 0
-                      bottomPadding: Style.space(2)
-                    }
-
-                    Repeater {
-                      model: root.openRouterModelsList
+                      model: root.availableModels
                       delegate: ModelMenuItem {
                         required property var modelData
                         width: modelMenuColumn.width
@@ -1096,7 +1041,7 @@ Item {
                     }
 
                     ModelMenuItem {
-                      visible: root.openRouterModelsList.length === 0
+                      visible: root.availableModels.length === 0
                       width: modelMenuColumn.width
                       label: "Configure OpenRouter in Settings…"
                       selected: false
@@ -1105,12 +1050,12 @@ Item {
                     }
 
                     PanelSeparator {
-                      visible: root.openRouterModelsList.length > 0
+                      visible: root.availableModels.length > 0
                       foreground: root.foreground
                     }
 
                     ModelMenuItem {
-                      visible: root.openRouterModelsList.length > 0
+                      visible: root.availableModels.length > 0
                       width: modelMenuColumn.width
                       label: "OpenRouter Settings…"
                       selected: false
@@ -1585,7 +1530,7 @@ Item {
                 Text {
                   textFormat: Text.PlainText
                   width: parent.width
-                  text: "• Bar icon: Click to open the pull-down menu (Open Chat, New Chat, Settings…).\n• Summon from anywhere with " + root.shortcutLabel + " (or `omarchy-shell shell toggle dpellerin.omachatgpt '{}'`).\n• OpenAI models use your local `codex login` session; OpenRouter models use the API key above."
+                  text: "• Bar icon: Click to open the pull-down menu (Open Chat, New Chat, Settings…).\n• Summon from anywhere with " + root.shortcutLabel + " (or `omarchy-shell shell toggle dpellerin.omachatgpt '{}'`).\n• Models run over HTTPS through OpenRouter using your API key above."
                   color: root.dim
                   wrapMode: Text.WordWrap
                   font.family: Style.font.family
@@ -1935,9 +1880,9 @@ Item {
 
             Text {
               width: parent.width
-              text: root.connected
-                ? "What’s on your mind?\n\nChat with OpenAI or OpenRouter models — your conversation resumes when you reopen it."
-                : "Connect an OpenAI Codex login or configure an OpenRouter API key in Settings to begin chatting."
+              text: root.connected && root.openRouterConfigured
+                ? "What’s on your mind?\n\nChat with OpenRouter models — your conversation resumes when you reopen it."
+                : "Add an OpenRouter API key in Settings to start chatting."
               color: root.dim
               horizontalAlignment: Text.AlignHCenter
               wrapMode: Text.Wrap
@@ -1946,7 +1891,7 @@ Item {
             }
 
             Button {
-              visible: !root.connected
+              visible: !root.connected || !root.openRouterConfigured
               anchors.horizontalCenter: parent.horizontalCenter
               text: "Configure OpenRouter in Settings…"
               bordered: true
@@ -2036,7 +1981,7 @@ Item {
               anchors.verticalCenter: parent.verticalCenter
               color: root.lastTurnFailed || !root.connected
                 ? root.urgent
-                : (root.thinking ? root.accent : "#3fb950")
+                : (!root.openRouterConfigured ? root.accent : (root.thinking ? root.accent : "#3fb950"))
             }
 
             Text {
@@ -2058,7 +2003,7 @@ Item {
             spacing: Style.space(6)
 
             Button {
-              visible: root.lastTurnFailed && root.connected && !root.thinking && root.lastRequest !== ""
+              visible: root.lastTurnFailed && root.connected && root.openRouterConfigured && !root.thinking && root.lastRequest !== ""
               text: "Retry"
               bordered: true
               foreground: root.foreground
@@ -2084,7 +2029,7 @@ Item {
             }
 
             Button {
-              visible: !root.connected && !root.openRouterConfigured
+              visible: !root.openRouterConfigured
               text: "Settings"
               bordered: true
               selected: true
@@ -2132,8 +2077,10 @@ Item {
           TextArea {
             id: prompt
             width: composer.availableWidth
-            enabled: root.connected && !root.thinking && !root.modelChangePending
-            placeholderText: root.thinking ? "Press Esc to stop" : "Message OmachatGPT"
+            enabled: root.connected && root.openRouterConfigured && !root.thinking && !root.modelChangePending
+            placeholderText: !root.openRouterConfigured
+              ? "Add an OpenRouter API key in Settings to chat"
+              : (root.thinking ? "Press Esc to stop" : "Message OmachatGPT")
             wrapMode: TextEdit.Wrap
             font.family: Style.font.family
             font.pixelSize: Style.font.body

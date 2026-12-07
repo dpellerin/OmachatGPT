@@ -73,7 +73,7 @@ async function handle(command) {
         emit({
             type: "ready",
             messages: ready.messages,
-            notice: "New chat",
+            notice: ready.openRouterConfigured ? "New chat" : "Add an OpenRouter API key in Settings to start chatting.",
             model: ready.model,
             reasoningEffort: ready.reasoningEffort,
             models: ready.models,
@@ -178,7 +178,11 @@ try {
     emit({
         type: "ready",
         messages: ready.messages,
-        notice: ready.resumed && ready.messages.length ? "Resumed previous chat" : "Ready",
+        notice: !ready.openRouterConfigured
+            ? "Add an OpenRouter API key in Settings to start chatting."
+            : ready.resumed && ready.messages.length
+                ? "Resumed previous chat"
+                : "Ready",
         model: ready.model,
         reasoningEffort: ready.reasoningEffort,
         models: ready.models,
